@@ -20,6 +20,7 @@ import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { Config } from "../config/schema.ts";
 import { mimeToExt, resolveServedType } from "../utils/mime.ts";
+import { isBlobDeleted } from "../storage/deletion.ts";
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
@@ -60,6 +61,9 @@ export function buildBlobsRouter(
 
     if (!SHA256_RE.test(hash)) {
       return next();
+    }
+    if (await isBlobDeleted(db, hash)) {
+      return errorResponse(ctx, 404, "Blob not found");
     }
 
     // Optional auth enforcement for private blobs (config-gated, not implemented in v1)
