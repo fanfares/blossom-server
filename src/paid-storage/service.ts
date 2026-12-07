@@ -5,6 +5,8 @@ import {
 } from "../payments/operation-lock.ts";
 import type { Client } from "@libsql/client";
 import { ulid } from "@std/ulid";
+import { MintBusyError } from "../payments/mint-ask-limiter.ts";
+import { createQuoteLockKey } from "../payments/quote-lock.ts";
 import type { PaidStorageConfig } from "../config/schema.ts";
 import {
   countOpenStoragePurchases,
@@ -135,9 +137,15 @@ export class PaidStorageService {
     payments?: LightningQuoteProvider,
     treasury?: TreasuryForwarder,
   ) {
-    this.payments = payments ?? new CashuPaymentProvider(config.cashu.mintUrl);
+    this.payments = payments ?? new CashuPaymentProvider(this.mintUrls);
     this.treasury = treasury ??
-      new CashuTreasuryForwarder(config.cashu.mintUrl);
+      new CashuTreasuryForwarder(this.mintUrls[0]);
+  }
+
+  /** Configured mints, best first; the first one is the default. */
+  private get mintUrls(): string[] {
+    const listed = this.config.cashu.mintUrls ?? [];
+    return listed.length > 0 ? listed : [this.config.cashu.mintUrl];
   }
 
   get enabled(): boolean {
@@ -285,10 +293,13 @@ export class PaidStorageService {
 
     await this.assertOpenPurchaseCapacity(pubkey, now);
     await consumePaymentRateLimit(this.db, "quote", pubkey);
+    const lockKey = createQuoteLockKey();
     const quote = await this.payments.createQuote(
       preview.amountSats,
       `Fanfares Blossom: upgrade to ${targetUnits} GB storage`,
+      { lockPubkey: lockKey.pubkey },
     );
+    const lock = quote.locked ? lockKey.secret : null;
     this.assertQuoteTerms(quote, preview.amountSats);
     const addedUnits = targetUnits - preview.currentUnits;
     const purchase: StoragePurchaseRecord = {
@@ -300,6 +311,8 @@ export class PaidStorageService {
       amountSats: preview.amountSats,
       invoice: quote.invoice,
       providerQuoteId: quote.providerQuoteId,
+      mintUrl: quote.mintUrl ?? this.mintUrls[0],
+      paymentLocked: lock !== null,
       state: "pending",
       invoiceExpires: quote.expiresAt,
       createdAt: now,
@@ -319,11 +332,7 @@ export class PaidStorageService {
         targetUnits,
         preview.grantChanges,
       );
-      await db.execute({
-        sql:
-          "INSERT INTO storage_purchase_providers (purchase_id, mint_url) VALUES (?, ?)",
-        args: [purchase.id, this.config.cashu.mintUrl],
-      });
+      await this.recordQuoteProvider(db, purchase, lock);
     });
     return purchase;
   }
@@ -444,12 +453,15 @@ export class PaidStorageService {
 
     await this.assertOpenPurchaseCapacity(pubkey, now);
     await consumePaymentRateLimit(this.db, "quote", pubkey);
+    const lockKey = createQuoteLockKey();
     const quote = await this.payments.createQuote(
       amountSats,
       "Fanfares Blossom: " + storageUnits + " storage unit" +
         (storageUnits === 1 ? "" : "s") + " for " + durationYears +
         " year" + (durationYears === 1 ? "" : "s"),
+      { lockPubkey: lockKey.pubkey },
     );
+    const lock = quote.locked ? lockKey.secret : null;
     this.assertQuoteTerms(quote, amountSats);
     const purchase: StoragePurchaseRecord = {
       id: ulid(),
@@ -460,6 +472,8 @@ export class PaidStorageService {
       amountSats,
       invoice: quote.invoice,
       providerQuoteId: quote.providerQuoteId,
+      mintUrl: quote.mintUrl ?? this.mintUrls[0],
+      paymentLocked: lock !== null,
       state: "pending",
       invoiceExpires: quote.expiresAt,
       createdAt: now,
@@ -481,11 +495,7 @@ export class PaidStorageService {
       } else {
         await insertStoragePurchase(db, purchase);
       }
-      await db.execute({
-        sql:
-          "INSERT INTO storage_purchase_providers (purchase_id, mint_url) VALUES (?, ?)",
-        args: [purchase.id, this.config.cashu.mintUrl],
-      });
+      await this.recordQuoteProvider(db, purchase, lock);
     });
     return purchase;
   }
@@ -630,12 +640,15 @@ export class PaidStorageService {
     if (existing) return existing;
     await this.assertOpenPurchaseCapacity(pubkey, now);
     await consumePaymentRateLimit(this.db, "quote", pubkey);
+    const lockKey = createQuoteLockKey();
     const quote = await this.payments.createQuote(
       amountSats,
       "Fanfares Blossom: extend " + storageUnits + " storage unit" +
         (storageUnits === 1 ? "" : "s") + " by " + durationYears +
         " year" + (durationYears === 1 ? "" : "s"),
+      { lockPubkey: lockKey.pubkey },
     );
+    const lock = quote.locked ? lockKey.secret : null;
     this.assertQuoteTerms(quote, amountSats);
     const purchase: StoragePurchaseRecord = {
       id: ulid(),
@@ -646,6 +659,8 @@ export class PaidStorageService {
       amountSats,
       invoice: quote.invoice,
       providerQuoteId: quote.providerQuoteId,
+      mintUrl: quote.mintUrl ?? this.mintUrls[0],
+      paymentLocked: lock !== null,
       state: "pending",
       invoiceExpires: quote.expiresAt,
       createdAt: now,
@@ -658,11 +673,7 @@ export class PaidStorageService {
     };
     await persist(async (db) => {
       await insertStorageExtensionPurchase(db, purchase, targets);
-      await db.execute({
-        sql:
-          "INSERT INTO storage_purchase_providers (purchase_id, mint_url) VALUES (?, ?)",
-        args: [purchase.id, this.config.cashu.mintUrl],
-      });
+      await this.recordQuoteProvider(db, purchase, lock);
     });
     return purchase;
   }
@@ -692,14 +703,18 @@ export class PaidStorageService {
     const purchase = await getStoragePurchase(this.db, id, pubkey);
     if (!purchase || purchase.state !== "pending") return purchase;
 
-    await this.assertPurchaseProvider(purchase.id);
+    const mintUrl = await this.purchaseMint(purchase.id);
     await consumePaymentRateLimit(this.db, "verify", pubkey);
     let providerStatus;
     try {
       providerStatus = await this.payments.checkQuote(
         purchase.providerQuoteId,
+        mintUrl,
       );
     } catch (error) {
+      // This server is pacing its asks to the mint; the purchase is unchanged
+      // and the next check (or the buyer's NUT-17 push) will settle it.
+      if (error instanceof MintBusyError) return purchase;
       if (this.isInvoiceExpired(purchase)) {
         // Keep the durable row pending so a later healthy mint check can still
         // credit a payment made immediately before expiry. The public response
@@ -865,13 +880,15 @@ export class PaidStorageService {
       );
     }
     try {
-      await this.assertPurchaseProvider(purchaseId);
+      const mintUrl = await this.purchaseMint(purchaseId);
       let mintPreviewJson = claimed.mintPreviewJson;
       if (!mintPreviewJson) {
         await renewLease();
         mintPreviewJson = await this.treasury.prepareClaim(
           claimed.grossAmountSats,
           await this.providerQuoteIdForPurchase(purchaseId),
+          mintUrl,
+          await this.lockSecretForPurchase(purchaseId),
         );
         await saveTreasuryClaim(this.db, purchaseId, this.now(), {
           mintPreviewJson,
@@ -881,7 +898,10 @@ export class PaidStorageService {
       let proofsJson = claimed.proofsJson;
       if (!proofsJson) {
         await renewLease();
-        proofsJson = await this.treasury.completeClaim(mintPreviewJson);
+        proofsJson = await this.treasury.completeClaim(
+          mintPreviewJson,
+          mintUrl,
+        );
         await saveTreasuryClaim(this.db, purchaseId, this.now(), {
           proofsJson,
         }, claimed.leaseToken);
@@ -894,6 +914,7 @@ export class PaidStorageService {
           proofsJson,
           claimed.destination,
           claimed.grossAmountSats,
+          mintUrl,
         );
         meltPreviewJson = prepared.meltPreviewJson;
         await saveTreasuryMelt(
@@ -910,12 +931,16 @@ export class PaidStorageService {
       let completed;
       try {
         await renewLease();
-        completed = await this.treasury.completePayout(meltPreviewJson);
+        completed = await this.treasury.completePayout(
+          meltPreviewJson,
+          mintUrl,
+        );
       } catch (error) {
         await this.discardTerminallyFailedMelt(
           purchaseId,
           meltPreviewJson,
           claimed.leaseToken,
+          mintUrl,
         );
         throw error;
       }
@@ -924,6 +949,7 @@ export class PaidStorageService {
           purchaseId,
           meltPreviewJson,
           claimed.leaseToken,
+          mintUrl,
         );
         throw new Error(
           "Cashu mint reports the treasury payment is still pending",
@@ -964,10 +990,14 @@ export class PaidStorageService {
     purchaseId: string,
     meltPreviewJson: string,
     leaseToken: string,
+    mintUrl: string,
   ): Promise<void> {
     let terminal = false;
     try {
-      terminal = await this.treasury.isPayoutTerminallyFailed(meltPreviewJson);
+      terminal = await this.treasury.isPayoutTerminallyFailed(
+        meltPreviewJson,
+        mintUrl,
+      );
     } catch {
       return;
     }
@@ -992,27 +1022,69 @@ export class PaidStorageService {
     return String(result.rows[0][0]);
   }
 
-  private async assertPurchaseProvider(purchaseId: string): Promise<void> {
+  /**
+   * The mint that issued a purchase's quote. Pre-migration quotes belong to
+   * the legacy provider. A purchase whose mint is no longer configured is
+   * refused rather than claimed at an unrelated mint: keep a mint in the list
+   * until its purchases are settled.
+   */
+  private async purchaseMint(purchaseId: string): Promise<string> {
     const result = await this.db.execute({
       sql:
         "SELECT mint_url FROM storage_purchase_providers WHERE purchase_id = ?",
       args: [purchaseId],
     });
+    let mintUrl: string;
     if (result.rows.length === 0) {
-      // Pre-migration quotes belong to the original configured provider. Refuse
-      // a silent mint rotation rather than claiming them at an unrelated mint.
+      mintUrl = this.config.cashu.legacyMintUrl;
       await this.db.execute({
         sql:
           "INSERT OR IGNORE INTO storage_purchase_providers (purchase_id, mint_url) VALUES (?, ?)",
-        args: [purchaseId, this.config.cashu.legacyMintUrl],
+        args: [purchaseId, mintUrl],
       });
-      if (this.config.cashu.mintUrl !== this.config.cashu.legacyMintUrl) {
+      if (!this.mintUrls.includes(mintUrl)) {
         throw new Error("Legacy purchase needs explicit provider migration");
       }
-    } else if (String(result.rows[0][0]) !== this.config.cashu.mintUrl) {
-      throw new Error(
-        "Purchase belongs to a different Cashu mint; drain or migrate it before rotating providers",
-      );
+    } else {
+      mintUrl = String(result.rows[0][0]);
+      if (!this.mintUrls.includes(mintUrl)) {
+        throw new Error(
+          "Purchase belongs to a Cashu mint that is no longer configured; add it back to drain its purchases",
+        );
+      }
+    }
+    return mintUrl;
+  }
+
+  /** The NUT-20 lock secret of a purchase's quote, or null when it is unlocked. */
+  private async lockSecretForPurchase(
+    purchaseId: string,
+  ): Promise<string | null> {
+    const result = await this.db.execute({
+      sql:
+        "SELECT lock_secret FROM storage_purchase_locks WHERE purchase_id = ?",
+      args: [purchaseId],
+    });
+    return result.rows[0] ? String(result.rows[0][0]) : null;
+  }
+
+  /** Records which mint issued a new purchase's quote, and its lock key if locked. */
+  private async recordQuoteProvider(
+    db: Pick<Client, "execute">,
+    purchase: StoragePurchaseRecord,
+    lockSecret: string | null,
+  ): Promise<void> {
+    await db.execute({
+      sql:
+        "INSERT INTO storage_purchase_providers (purchase_id, mint_url) VALUES (?, ?)",
+      args: [purchase.id, purchase.mintUrl ?? this.mintUrls[0]],
+    });
+    if (lockSecret) {
+      await db.execute({
+        sql:
+          "INSERT INTO storage_purchase_locks (purchase_id, lock_secret) VALUES (?, ?)",
+        args: [purchase.id, lockSecret],
+      });
     }
   }
 

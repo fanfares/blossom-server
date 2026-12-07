@@ -20,6 +20,10 @@ export interface StoragePurchaseRecord {
   alignmentAmountSats: number;
   /** Package size (in units) an upgrade moves the buyer to; null otherwise. */
   targetUnits?: number | null;
+  /** Mint that issued the quote (storage_purchase_providers); null for legacy rows. */
+  mintUrl?: string | null;
+  /** True when the quote is NUT-20 locked to a server-held key. */
+  paymentLocked?: boolean;
 }
 
 export interface StorageAlignmentTargetRecord {
@@ -73,6 +77,8 @@ function rowToPurchase(
     targetUnits: row[17] === null || row[17] === undefined
       ? null
       : Number(row[17]),
+    mintUrl: row[18] === null || row[18] === undefined ? null : String(row[18]),
+    paymentLocked: Number(row[19] ?? 0) === 1,
   };
 }
 
@@ -96,7 +102,11 @@ const PURCHASE_SELECT_COLUMNS = `${PURCHASE_COLUMNS},
   COALESCE((SELECT a.alignment_amount_sats FROM storage_purchase_alignments a
             WHERE a.purchase_id = storage_purchases.id), 0),
   (SELECT u.target_units FROM storage_purchase_upgrades u
-   WHERE u.purchase_id = storage_purchases.id)
+   WHERE u.purchase_id = storage_purchases.id),
+  (SELECT p.mint_url FROM storage_purchase_providers p
+   WHERE p.purchase_id = storage_purchases.id),
+  EXISTS (SELECT 1 FROM storage_purchase_locks l
+          WHERE l.purchase_id = storage_purchases.id)
 `;
 
 function storagePurchaseInsert(purchase: StoragePurchaseRecord) {

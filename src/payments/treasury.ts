@@ -12,6 +12,7 @@ import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { fetchPublicHttpUrl } from "../utils/public-http.ts";
 import { readBoundedJson } from "../utils/http-body.ts";
 import { withPaymentTimeout } from "./timeout.ts";
+import { lockPubkeyFor } from "./quote-lock.ts";
 
 export interface PreparedTreasuryPayout {
   meltPreviewJson: string;
@@ -25,16 +26,33 @@ export interface CompletedTreasuryPayout {
   paymentPreimage: string | null;
 }
 
+/**
+ * Every call takes the mint that issued the purchase's quote (`mintUrl`); when
+ * omitted, the forwarder's default mint is used. A claim's proofs are always
+ * melted at the mint that issued them.
+ */
 export interface TreasuryForwarder {
-  prepareClaim(amountSats: number, providerQuoteId: string): Promise<string>;
-  completeClaim(mintPreviewJson: string): Promise<string>;
+  prepareClaim(
+    amountSats: number,
+    providerQuoteId: string,
+    mintUrl?: string,
+    lockSecret?: string | null,
+  ): Promise<string>;
+  completeClaim(mintPreviewJson: string, mintUrl?: string): Promise<string>;
   preparePayout(
     proofsJson: string,
     destination: string,
     grossAmountSats: number,
+    mintUrl?: string,
   ): Promise<PreparedTreasuryPayout>;
-  completePayout(meltPreviewJson: string): Promise<CompletedTreasuryPayout>;
-  isPayoutTerminallyFailed(meltPreviewJson: string): Promise<boolean>;
+  completePayout(
+    meltPreviewJson: string,
+    mintUrl?: string,
+  ): Promise<CompletedTreasuryPayout>;
+  isPayoutTerminallyFailed(
+    meltPreviewJson: string,
+    mintUrl?: string,
+  ): Promise<boolean>;
 }
 
 interface LightningAddressDetails {
@@ -46,7 +64,7 @@ interface LightningAddressDetails {
 
 /** Claims paid mint quotes and melts the resulting Cashu proofs to an operator Lightning Address. */
 export class CashuTreasuryForwarder implements TreasuryForwarder {
-  private walletPromise: Promise<Wallet> | null = null;
+  private readonly wallets = new Map<string, Promise<Wallet>>();
 
   constructor(
     private readonly mintUrl: string,
@@ -58,18 +76,36 @@ export class CashuTreasuryForwarder implements TreasuryForwarder {
   async prepareClaim(
     amountSats: number,
     providerQuoteId: string,
+    mintUrl?: string,
+    lockSecret?: string | null,
   ): Promise<string> {
-    const wallet = await this.getWallet();
+    const wallet = await this.getWallet(mintUrl);
+    // A NUT-20 locked quote needs a signature from its lock key; cashu-ts
+    // only signs when given the quote object with its pubkey.
+    const quote = lockSecret
+      ? {
+        quote: providerQuoteId,
+        pubkey: lockPubkeyFor(lockSecret),
+      } as unknown as Parameters<Wallet["prepareMint"]>[2]
+      : providerQuoteId;
     const preview = await withPaymentTimeout(
-      wallet.prepareMint("bolt11", amountSats, providerQuoteId),
+      wallet.prepareMint(
+        "bolt11",
+        amountSats,
+        quote,
+        lockSecret ? { privkey: lockSecret } : undefined,
+      ),
       this.operationTimeoutMs,
       "Cashu treasury claim preparation",
     );
     return serializePreview(preview);
   }
 
-  async completeClaim(mintPreviewJson: string): Promise<string> {
-    const wallet = await this.getWallet();
+  async completeClaim(
+    mintPreviewJson: string,
+    mintUrl?: string,
+  ): Promise<string> {
+    const wallet = await this.getWallet(mintUrl);
     const preview = deserializeMintPreview(mintPreviewJson);
     try {
       const proofs = await withPaymentTimeout(
@@ -117,8 +153,9 @@ export class CashuTreasuryForwarder implements TreasuryForwarder {
     proofsJson: string,
     destination: string,
     grossAmountSats: number,
+    mintUrl?: string,
   ): Promise<PreparedTreasuryPayout> {
-    const wallet = await this.getWallet();
+    const wallet = await this.getWallet(mintUrl);
     const proofs = JSON.parse(proofsJson) as Proof[];
     const available = proofs.reduce((sum, proof) => sum + proof.amount, 0);
     if (available < grossAmountSats) {
@@ -177,8 +214,9 @@ export class CashuTreasuryForwarder implements TreasuryForwarder {
 
   async completePayout(
     meltPreviewJson: string,
+    mintUrl?: string,
   ): Promise<CompletedTreasuryPayout> {
-    const wallet = await this.getWallet();
+    const wallet = await this.getWallet(mintUrl);
     const preview = deserializeMeltPreview(meltPreviewJson);
     const check = () =>
       withPaymentTimeout(
@@ -304,12 +342,15 @@ export class CashuTreasuryForwarder implements TreasuryForwarder {
    * Only an UNPAID quote past its own expiry is terminal; PENDING and PAID must
    * keep replaying the persisted preview so a payout can never be duplicated.
    */
-  async isPayoutTerminallyFailed(meltPreviewJson: string): Promise<boolean> {
+  async isPayoutTerminallyFailed(
+    meltPreviewJson: string,
+    mintUrl?: string,
+  ): Promise<boolean> {
     const parsed = parsePreview(meltPreviewJson);
     const quote = parsed.quote as { quote?: unknown } | undefined;
     const quoteId = typeof quote?.quote === "string" ? quote.quote : null;
     if (!quoteId) return false;
-    const wallet = await this.getWallet();
+    const wallet = await this.getWallet(mintUrl);
     const status = await withPaymentTimeout(
       wallet.checkMeltQuoteBolt11(quoteId),
       this.operationTimeoutMs,
@@ -321,21 +362,22 @@ export class CashuTreasuryForwarder implements TreasuryForwarder {
       expiry <= Math.floor(Date.now() / 1000);
   }
 
-  /** Loads the configured Cashu mint once for all quote claims and treasury melts. */
-  private async getWallet(): Promise<Wallet> {
-    if (!this.walletPromise) {
-      const wallet = this.walletFactory(this.mintUrl);
-      this.walletPromise = withPaymentTimeout(
+  /** Loads each Cashu mint once for all of its quote claims and treasury melts. */
+  private async getWallet(mintUrl: string = this.mintUrl): Promise<Wallet> {
+    let pending = this.wallets.get(mintUrl);
+    if (!pending) {
+      const wallet = this.walletFactory(mintUrl);
+      pending = withPaymentTimeout(
         wallet.loadMint(),
         this.operationTimeoutMs,
         "Cashu mint initialization",
       ).then(() => wallet);
+      this.wallets.set(mintUrl, pending);
     }
-    const pending = this.walletPromise;
     try {
       return await pending;
     } catch (error) {
-      if (this.walletPromise === pending) this.walletPromise = null;
+      if (this.wallets.get(mintUrl) === pending) this.wallets.delete(mintUrl);
       throw error;
     }
   }

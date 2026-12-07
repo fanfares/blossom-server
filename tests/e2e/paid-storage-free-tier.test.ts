@@ -34,6 +34,8 @@ class FakePayments implements LightningQuoteProvider {
   state: LightningQuoteState = "pending";
   createCalls = 0;
   amounts = new Map<string, number>();
+  /** When set, quotes come back NUT-20 locked from this mint. */
+  lockedAt: string | null = null;
 
   createQuote(amountSats: number) {
     this.createCalls++;
@@ -45,6 +47,7 @@ class FakePayments implements LightningQuoteProvider {
       expiresAt: Math.floor(Date.now() / 1000) + 600,
       amountSats,
       unit: "sat",
+      ...(this.lockedAt ? { mintUrl: this.lockedAt, locked: true } : {}),
     });
   }
 
@@ -448,6 +451,41 @@ Deno.test({
         "Storage payment required: upgrade to the 10 GB package",
       );
       assertEquals(second.headers.get("X-Lightning"), "lnbc-125-2");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "purchases share their mint quote for NUT-17 push only when it is locked",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    await withApp({}, async ({ app, payments }) => {
+      const open = await (await app.fetch(
+        storageRequest("/storage/purchases", {
+          storageUnits: 1,
+          durationYears: 1,
+        }),
+      )).json();
+      assertEquals(open.payment, null);
+
+      payments.lockedAt = "https://mint.minibits.cash/Bitcoin";
+      const locked = await (await app.fetch(
+        storageRequest("/storage/purchases", {
+          storageUnits: 2,
+          durationYears: 1,
+        }),
+      )).json();
+      assertEquals(locked.payment, {
+        mintUrl: "https://mint.minibits.cash/Bitcoin",
+        quoteId: "free-tier-quote-2",
+      });
+      // The stored purchase keeps it on later reads too.
+      const reread = await (await app.fetch(
+        storageRequest(`/storage/purchases/${locked.id}`),
+      )).json();
+      assertEquals(reread.payment?.quoteId, "free-tier-quote-2");
     });
   },
 });

@@ -249,5 +249,10 @@ function toPublicPurchase(
     alignedExpiresAt: purchase.alignedExpiresAt,
     baseAmountSats: purchase.baseAmountSats,
     alignmentAmountSats: purchase.alignmentAmountSats,
+    // Where to watch the invoice over NUT-17. Only for NUT-20 locked quotes:
+    // an unlocked quote id would let anyone mint the paid proofs.
+    payment: purchase.paymentLocked && purchase.mintUrl
+      ? { mintUrl: purchase.mintUrl, quoteId: purchase.providerQuoteId }
+      : null,
   };
 }

@@ -555,6 +555,12 @@ const PaidStorageSchema = z.object({
         .describe(
           "Cashu mint used to create and verify Lightning mint quotes for storage purchases.",
         ),
+      mintUrls: z
+        .array(z.string().url())
+        .optional()
+        .describe(
+          "Ordered Cashu mints for storage invoices, best first. New quotes go to the first healthy mint and fall back down the list; each purchase is checked, claimed and forwarded at the mint that issued it. Defaults to [mintUrl]. Keep every mint that may still hold unsettled purchases in the list.",
+        ),
     })
     .optional()
     .transform((v) =>
@@ -566,6 +572,7 @@ const PaidStorageSchema = z.object({
           mintUrl: z.string().url().default(
             "https://mint.minibits.cash/Bitcoin",
           ),
+          mintUrls: z.array(z.string().url()).optional(),
         }).parse({})
     ),
   treasury: z
