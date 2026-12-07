@@ -1,5 +1,6 @@
 import { BUILD_REVISION } from "../src/build-info.ts";
 import { Container } from "@cloudflare/containers";
+import { edgeOrForward, tursoConfigFromEnv } from "./edge-blobs.ts";
 
 const HEX_64_RE = /^[a-f0-9]{64}$/;
 const DEPLOY_PROBE = BUILD_REVISION;
@@ -9,7 +10,8 @@ type Env = {
   R2_ACCESS_KEY_ID: string;
   R2_SECRET_ACCESS_KEY: string;
   R2_BUCKET: string;
-  BLOSSOM_R2: R2Bucket;
+  /** Absent in the branch preview, which keeps blobs on the container disk. */
+  BLOSSOM_R2?: R2Bucket;
   blossom_metadata: D1Database;
   TURSO_DATABASE_URL?: string;
   TURSO_AUTH_TOKEN?: string;
@@ -435,6 +437,9 @@ async function handleMetadataApi(
     const max = parseIntParam(url.searchParams.get("max"), 1000, 1, 1000);
     const cursor = url.searchParams.get("cursor") ?? undefined;
 
+    if (!env.BLOSSOM_R2) {
+      return json({ error: "no R2 binding in this deployment" }, 501);
+    }
     const page = await env.BLOSSOM_R2.list({ cursor, limit: max });
     let scanned = 0;
     let imported = 0;
@@ -572,19 +577,37 @@ export default {
     const metaResponse = await handleMetadataApi(request, env);
     if (metaResponse) return metaResponse;
 
-    // Keep blob upload/download paths on the existing container runtime.
-    const container = env.BLOSSOM_APP.getByName("primary");
-    await container.start();
-    const response = await container.fetch(request);
-
-    ctx.waitUntil(
-      syncFromUploadResponse(request, response, env).catch(() => {}),
+    // Blob reads are served from R2 at the edge when the tombstone/metadata
+    // lookup and the R2 object agree; anything else goes to the container.
+    return await edgeOrForward(
+      request,
+      {
+        r2: env.BLOSSOM_R2,
+        turso: tursoConfigFromEnv(env),
+        waitUntil: (promise) => ctx.waitUntil(promise),
+        touchMirror: (hash, timestamp) => touchAccess(env, hash, timestamp),
+      },
+      () => forwardToContainer(request, env, ctx),
     );
-    ctx.waitUntil(
-      syncAccessFromBlobRead(request, response, env).catch(() => {}),
-    );
-    ctx.waitUntil(syncDelete(request, response, env).catch(() => {}));
-
-    return response;
   },
 };
+
+async function forwardToContainer(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const container = env.BLOSSOM_APP.getByName("primary");
+  await container.start();
+  const response = await container.fetch(request);
+
+  ctx.waitUntil(
+    syncFromUploadResponse(request, response, env).catch(() => {}),
+  );
+  ctx.waitUntil(
+    syncAccessFromBlobRead(request, response, env).catch(() => {}),
+  );
+  ctx.waitUntil(syncDelete(request, response, env).catch(() => {}));
+
+  return response;
+}
