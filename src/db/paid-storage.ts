@@ -35,7 +35,12 @@ export interface StorageGrantRecord {
 }
 
 export interface StorageQuotaSummary {
+  /** Total usable quota: the free tier plus every active paid grant. */
   quotaBytes: number;
+  /** The non-expiring free-tier part of quotaBytes. */
+  freeBytes: number;
+  /** The paid part of quotaBytes, from active grants only. */
+  paidBytes: number;
   usedBytes: number;
   reservedBytes: number;
   availableBytes: number;
@@ -525,6 +530,7 @@ export async function getStorageQuotaSummary(
   db: Client,
   pubkey: string,
   now: number,
+  freeBytes = 0,
 ): Promise<StorageQuotaSummary> {
   const rs = await db.execute({
     sql: `SELECT
@@ -535,11 +541,14 @@ export async function getStorageQuotaSummary(
     args: [pubkey, now, pubkey, pubkey, now, pubkey, now],
   });
   const row = rs.rows[0];
-  const quotaBytes = Number(row?.[0] ?? 0);
+  const paidBytes = Number(row?.[0] ?? 0);
+  const quotaBytes = paidBytes + freeBytes;
   const usedBytes = Number(row?.[1] ?? 0);
   const reservedBytes = Number(row?.[2] ?? 0);
   return {
     quotaBytes,
+    freeBytes,
+    paidBytes,
     usedBytes,
     reservedBytes,
     availableBytes: Math.max(0, quotaBytes - usedBytes - reservedBytes),
@@ -577,6 +586,8 @@ export async function reserveStorageQuota(
     sizeBytes: number;
     now: number;
     expiresAt: number;
+    /** Non-expiring free-tier bytes added to the user's paid grants. */
+    freeBytes?: number;
   },
 ): Promise<boolean> {
   await db.execute({
@@ -586,7 +597,7 @@ export async function reserveStorageQuota(
   const rs = await db.execute({
     sql: `INSERT INTO upload_reservations (id, pubkey, size_bytes, expires_at)
           SELECT ?, ?, ?, ?
-          WHERE ? <=
+          WHERE ? <= ? +
             COALESCE((SELECT SUM(quota_bytes) FROM storage_grants WHERE pubkey = ? AND expires_at > ?), 0)
             - COALESCE((SELECT SUM(b.size) FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ?), 0)
             - COALESCE((SELECT SUM(size_bytes) FROM upload_reservations WHERE pubkey = ? AND expires_at > ?), 0)`,
@@ -596,6 +607,7 @@ export async function reserveStorageQuota(
       input.sizeBytes,
       input.expiresAt,
       input.sizeBytes,
+      input.freeBytes ?? 0,
       input.pubkey,
       input.now,
       input.pubkey,
@@ -618,6 +630,8 @@ export async function renewStorageReservation(
     sizeBytes: number;
     now: number;
     expiresAt: number;
+    /** Non-expiring free-tier bytes added to the user's paid grants. */
+    freeBytes?: number;
   },
 ): Promise<boolean> {
   const rs = await db.execute({
@@ -625,7 +639,7 @@ export async function renewStorageReservation(
           SET size_bytes = ?, expires_at = ?
           WHERE id = ? AND pubkey = ?
             AND expires_at > ?
-            AND ? <=
+            AND ? <= ? +
               COALESCE((SELECT SUM(quota_bytes) FROM storage_grants WHERE pubkey = ? AND expires_at > ?), 0)
               - COALESCE((SELECT SUM(b.size) FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ?), 0)
               - COALESCE((SELECT SUM(size_bytes) FROM upload_reservations WHERE pubkey = ? AND id != ? AND expires_at > ?), 0)`,
@@ -636,6 +650,7 @@ export async function renewStorageReservation(
       input.pubkey,
       input.now,
       input.sizeBytes,
+      input.freeBytes ?? 0,
       input.pubkey,
       input.now,
       input.pubkey,

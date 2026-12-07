@@ -320,14 +320,27 @@ export function buildUploadRouter(
       }
 
       if (requiredBytes > 0) {
-        const now = Math.floor(Date.now() / 1000);
-        const reserved = await reserveStorageQuota(db, {
-          id: reqId,
-          pubkey: auth.pubkey,
-          sizeBytes: requiredBytes,
-          now,
-          expiresAt: now + config.paidStorage.reservationTtlSeconds,
-        });
+        const pubkey = auth.pubkey;
+        const reserve = () => {
+          const now = Math.floor(Date.now() / 1000);
+          return reserveStorageQuota(db, {
+            id: reqId,
+            pubkey,
+            sizeBytes: requiredBytes,
+            now,
+            expiresAt: now + config.paidStorage.reservationTtlSeconds,
+            freeBytes: config.paidStorage.freeQuotaBytes,
+          });
+        };
+        let reserved = await reserve();
+        if (!reserved) {
+          // BUD-07: a client that paid the X-Lightning invoice retries the
+          // same request. The mint is the authority on payment, so settle any
+          // of this buyer's pending invoices first and try once more, rather
+          // than refusing an upload the buyer has already paid for.
+          await settlePendingPurchases(paidStorage, pubkey);
+          reserved = await reserve();
+        }
         if (!reserved) {
           await ctx.req.raw.body?.cancel();
           const paymentResponse = await getQuotaPaymentResponse(
@@ -336,6 +349,7 @@ export function buildUploadRouter(
             auth.pubkey,
             requiredBytes,
             config,
+            { alreadySettled: true },
           );
           if (paymentResponse) return paymentResponse;
           return errorResponse(
@@ -350,6 +364,7 @@ export function buildUploadRouter(
           pubkey: auth.pubkey,
           sizeBytes: requiredBytes,
           ttlSeconds: config.paidStorage.reservationTtlSeconds,
+          freeBytes: config.paidStorage.freeQuotaBytes,
         });
       }
     }
@@ -589,41 +604,67 @@ async function getQuotaPaymentResponse(
   pubkey: string,
   requiredBytes: number,
   config: Config,
+  options: { alreadySettled?: boolean } = {},
 ): Promise<Response | null> {
   if (requiredBytes <= 0) return null;
-  let quota = await paidStorage.getQuota(pubkey);
-  if (quota.availableBytes >= requiredBytes) return null;
-
-  const shortfall = requiredBytes - quota.availableBytes;
-  const units = Math.ceil(shortfall / paidStorage.plan.quotaBytesPerUnit);
-  if (units > paidStorage.plan.maxUnitsPerPurchase) {
-    return errorResponse(
-      ctx,
-      507,
-      "Upload exceeds the maximum purchasable storage quota",
-    );
+  // Credit invoices the buyer already paid before sizing a new one, so a paid
+  // purchase is never answered with a second invoice for the same bytes.
+  if (!options.alreadySettled) {
+    await settlePendingPurchases(paidStorage, pubkey);
   }
 
   try {
-    let purchase = await paidStorage.getOrCreatePurchase(pubkey, units);
-    purchase = await paidStorage.refreshPurchase(purchase.id, pubkey) ??
-      purchase;
-    if (purchase.state === "paid") {
-      quota = await paidStorage.getQuota(pubkey);
-      if (quota.availableBytes >= requiredBytes) return null;
-    }
+    // Two passes at most: the first may find (and credit) an invoice that was
+    // already paid or expire one that lapsed. Either way the next challenge
+    // must be a fresh, payable invoice sized from the updated quota, never the
+    // spent or dead one.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const quota = await paidStorage.getQuota(pubkey);
+      // availableBytes is clamped at zero, so it hides how far a user is
+      // already over quota (for example legacy files stored before paid
+      // storage). Charge for the real gap, or a paid invoice would still leave
+      // the upload refused.
+      const shortfall = requiredBytes -
+        (quota.quotaBytes - quota.usedBytes - quota.reservedBytes);
+      if (shortfall <= 0) return null;
 
-    const reason = `Storage payment required: ${units} unit${
-      units === 1 ? "" : "s"
-    }`;
-    const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-    return ctx.body(reason, 402, {
-      "Content-Type": "text/plain",
-      "X-Reason": reason,
-      "X-Lightning": purchase.invoice,
-      "X-Storage-Payment-Id": purchase.id,
-      "X-Storage-Purchase-Url": `${baseUrl}/storage/purchases/${purchase.id}`,
-    });
+      const units = Math.ceil(shortfall / paidStorage.plan.quotaBytesPerUnit);
+      if (units > paidStorage.plan.maxUnitsPerPurchase) {
+        return errorResponse(
+          ctx,
+          507,
+          "Upload exceeds the maximum purchasable storage quota",
+        );
+      }
+
+      let purchase = await paidStorage.getOrCreatePurchase(pubkey, units);
+      purchase = await paidStorage.refreshPurchase(purchase.id, pubkey) ??
+        purchase;
+      if (purchase.state !== "pending") continue;
+
+      const reason = `Storage payment required: ${units} unit${
+        units === 1 ? "" : "s"
+      }`;
+      const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
+      return ctx.body(reason, 402, {
+        "Content-Type": "text/plain",
+        "X-Reason": reason,
+        "X-Lightning": purchase.invoice,
+        "X-Storage-Payment-Id": purchase.id,
+        "X-Storage-Purchase-Url": `${baseUrl}/storage/purchases/${purchase.id}`,
+      });
+    }
+    const quota = await paidStorage.getQuota(pubkey);
+    if (
+      quota.quotaBytes - quota.usedBytes - quota.reservedBytes >= requiredBytes
+    ) {
+      return null;
+    }
+    return errorResponse(
+      ctx,
+      503,
+      "Storage checkout is settling; retry shortly",
+    );
   } catch (err) {
     if (err instanceof RangeError) {
       return errorResponse(ctx, 429, err.message);
@@ -631,4 +672,18 @@ async function getQuotaPaymentResponse(
     console.error("Failed to create storage payment challenge:", err);
     return errorResponse(ctx, 502, "Lightning invoice provider unavailable");
   }
+}
+
+/**
+ * Settles this buyer's open invoices against the mint (bounded batch). The mint
+ * is the payment authority, so a client that paid the X-Lightning invoice and
+ * retried (BUD-07) is credited here even if it never polled the purchase.
+ */
+async function settlePendingPurchases(
+  paidStorage: PaidStorageService,
+  pubkey: string,
+): Promise<void> {
+  await paidStorage.processPendingPurchases(10, pubkey).catch((err) =>
+    console.error("[paid-storage] Upload-time settlement failed:", err)
+  );
 }

@@ -50,6 +50,8 @@ import {
 } from "../payments/treasury.ts";
 
 export interface PaidStoragePlan {
+  /** Non-expiring free storage every uploader gets; 0 means no free tier. */
+  freeQuotaBytes: number;
   quotaBytesPerUnit: number;
   durationDays: number;
   priceUsdCents: number;
@@ -112,6 +114,7 @@ export class PaidStorageService {
 
   get plan(): PaidStoragePlan {
     return {
+      freeQuotaBytes: this.config.freeQuotaBytes,
       quotaBytesPerUnit: this.config.quotaBytesPerUnit,
       durationDays: this.config.durationDays,
       priceUsdCents: this.config.priceUsdCents,
@@ -122,7 +125,12 @@ export class PaidStorageService {
   }
 
   async getQuota(pubkey: string): Promise<StorageQuotaSummary> {
-    return await getStorageQuotaSummary(this.db, pubkey, this.now());
+    return await getStorageQuotaSummary(
+      this.db,
+      pubkey,
+      this.now(),
+      this.config.freeQuotaBytes,
+    );
   }
 
   async getActiveGrants(pubkey: string): Promise<StorageGrantRecord[]> {

@@ -19,6 +19,7 @@ export function startStorageReservationLease(
     pubkey: string;
     sizeBytes: number;
     ttlSeconds: number;
+    freeBytes?: number;
   },
 ): StorageReservationLease {
   let stopped = false;
@@ -37,6 +38,7 @@ export function startStorageReservationLease(
         sizeBytes,
         now,
         expiresAt: now + input.ttlSeconds,
+        freeBytes: input.freeBytes,
       });
     } catch {
       healthy = false;

@@ -479,6 +479,14 @@ const PaidStorageSchema = z.object({
     .describe(
       "Require authenticated uploaders to have an active paid storage grant.",
     ),
+  freeQuotaBytes: z
+    .number()
+    .int()
+    .min(0)
+    .default(0)
+    .describe(
+      "Free storage every uploader gets without paying. It never expires and is added to any paid grants. Default: 0 (no free tier).",
+    ),
   quotaBytesPerUnit: z
     .number()
     .int()

@@ -27,6 +27,7 @@ list:
 
 paidStorage:
   enabled: true
+  freeQuotaBytes: 524288000
   quotaBytesPerUnit: 1073741824
   durationDays: 365
   priceUsdCents: 100

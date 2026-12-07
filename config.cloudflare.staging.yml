@@ -81,6 +81,9 @@ paidStorage:
   # until migrations, reconciliation, mint health, and legacy-user quota
   # policy are verified; nothing in this file ever deploys to production.
   enabled: true
+  # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
+  # add to it. Files beyond it need a paid grant.
+  freeQuotaBytes: 524288000
   priceSats: 5
   maxDurationYears: 5
   cashu:
