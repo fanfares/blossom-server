@@ -628,8 +628,11 @@ async function getQuotaPaymentResponse(
         (quota.quotaBytes - quota.usedBytes - quota.reservedBytes);
       if (shortfall <= 0) return null;
 
-      const units = Math.ceil(shortfall / paidStorage.plan.quotaBytesPerUnit);
-      if (units > paidStorage.plan.maxUnitsPerPurchase) {
+      const checkout = await paidStorage.purchaseForShortfall(
+        pubkey,
+        shortfall,
+      );
+      if (!checkout) {
         return errorResponse(
           ctx,
           507,
@@ -637,14 +640,18 @@ async function getQuotaPaymentResponse(
         );
       }
 
-      let purchase = await paidStorage.getOrCreatePurchase(pubkey, units);
-      purchase = await paidStorage.refreshPurchase(purchase.id, pubkey) ??
-        purchase;
+      const purchase =
+        await paidStorage.refreshPurchase(checkout.purchase.id, pubkey) ??
+          checkout.purchase;
       if (purchase.state !== "pending") continue;
 
-      const reason = `Storage payment required: ${units} unit${
-        units === 1 ? "" : "s"
-      }`;
+      const reason = purchase.purchaseType === "upgrade"
+        ? `Storage payment required: upgrade to the ${checkout.units} GB package`
+        : paidStorage.plan.packages.length > 0
+        ? `Storage payment required: ${checkout.units} GB package`
+        : `Storage payment required: ${checkout.units} unit${
+          checkout.units === 1 ? "" : "s"
+        }`;
       const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
       return ctx.body(reason, 402, {
         "Content-Type": "text/plain",

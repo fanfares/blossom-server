@@ -15,11 +15,13 @@ import {
   findPendingStorageAlignedPurchase,
   findPendingStorageExtensionPurchase,
   findPendingStoragePurchase,
+  findPendingStorageUpgradePurchase,
   getStoragePurchase,
   getStorageQuotaSummary,
   insertStorageAlignedPurchase,
   insertStorageExtensionPurchase,
   insertStoragePurchase,
+  insertStorageUpgradePurchase,
   listActiveStorageGrants,
   listPendingStoragePurchases,
   listStorageAlignmentTargets,
@@ -49,9 +51,39 @@ import {
   type TreasuryForwarder,
 } from "../payments/treasury.ts";
 
+export interface StoragePackage {
+  units: number;
+  quotaBytes: number;
+  priceSatsPerYear: number;
+}
+
+/** The buyer's current package: all active paid grants taken together. */
+export interface StoragePackageSummary {
+  units: number;
+  quotaBytes: number;
+  /** When the package ends (latest grant expiry). */
+  expiresAt: number;
+  /** True when every grant ends together, as packages bought here always do. */
+  aligned: boolean;
+}
+
+export interface StorageUpgradePreview {
+  currentUnits: number;
+  targetUnits: number;
+  targetExpiresAt: number;
+  remainingSeconds: number;
+  addedBytes: number;
+  baseAmountSats: number;
+  alignmentAmountSats: number;
+  amountSats: number;
+  grantChanges: StorageAlignmentTargetRecord[];
+}
+
 export interface PaidStoragePlan {
   /** Non-expiring free storage every uploader gets; 0 means no free tier. */
   freeQuotaBytes: number;
+  /** Fixed package sizes; empty means free-form capacity purchases. */
+  packages: StoragePackage[];
   quotaBytesPerUnit: number;
   durationDays: number;
   priceUsdCents: number;
@@ -115,6 +147,11 @@ export class PaidStorageService {
   get plan(): PaidStoragePlan {
     return {
       freeQuotaBytes: this.config.freeQuotaBytes,
+      packages: this.packageUnits.map((units) => ({
+        units,
+        quotaBytes: units * this.config.quotaBytesPerUnit,
+        priceSatsPerYear: units * this.config.priceSats,
+      })),
       quotaBytesPerUnit: this.config.quotaBytesPerUnit,
       durationDays: this.config.durationDays,
       priceUsdCents: this.config.priceUsdCents,
@@ -135,6 +172,186 @@ export class PaidStorageService {
 
   async getActiveGrants(pubkey: string): Promise<StorageGrantRecord[]> {
     return await listActiveStorageGrants(this.db, pubkey, this.now());
+  }
+
+  /** Summarizes the buyer's active paid grants as one package, or null. */
+  async getPackage(pubkey: string): Promise<StoragePackageSummary | null> {
+    const grants = await this.getActiveGrants(pubkey);
+    if (grants.length === 0) return null;
+    const quotaBytes = grants.reduce((sum, grant) => sum + grant.quotaBytes, 0);
+    const expiries = grants.map((grant) => grant.expiresAt);
+    return {
+      units: Math.round(quotaBytes / this.config.quotaBytesPerUnit),
+      quotaBytes,
+      expiresAt: Math.max(...expiries),
+      aligned: Math.min(...expiries) === Math.max(...expiries),
+    };
+  }
+
+  /**
+   * Prices moving the buyer's current package up to a bigger one. The new
+   * capacity runs to the current expiry, so the buyer pays the size difference
+   * for the time left; any grant ending earlier is raised to that expiry and
+   * charged for the gap (both at the normal per-unit-year price, rounded up
+   * once).
+   */
+  async previewUpgrade(
+    pubkey: string,
+    targetUnits: number,
+    now = this.now(),
+  ): Promise<StorageUpgradePreview> {
+    if (!this.enabled) throw new Error("Paid storage is disabled");
+    if (!this.packageUnits.includes(targetUnits)) {
+      throw new RangeError("Choose one of the offered storage packages");
+    }
+    const grants = await listActiveStorageGrants(this.db, pubkey, now);
+    if (grants.length === 0) {
+      throw new RangeError("No active package to upgrade; buy one instead");
+    }
+    const currentBytes = grants.reduce((sum, g) => sum + g.quotaBytes, 0);
+    const targetBytes = targetUnits * this.config.quotaBytesPerUnit;
+    if (targetBytes <= currentBytes) {
+      throw new RangeError("Upgrade to a package bigger than your current one");
+    }
+    const targetExpiresAt = Math.max(...grants.map((g) => g.expiresAt));
+    const remainingSeconds = targetExpiresAt - now;
+    const addedBytes = targetBytes - currentBytes;
+    const grantChanges = grants
+      .filter((g) => g.expiresAt < targetExpiresAt)
+      .map((g) => ({
+        grantPurchaseId: g.purchaseId,
+        quotaBytes: g.quotaBytes,
+        originalExpiresAt: g.expiresAt,
+        targetExpiresAt,
+      }));
+    const unitYear = BigInt(this.config.quotaBytesPerUnit) *
+      BigInt(this.durationSecondsPerYear);
+    const price = BigInt(this.config.priceSats);
+    const ceilSats = (byteSeconds: bigint) =>
+      Number((byteSeconds * price + unitYear - 1n) / unitYear);
+    const baseByteSeconds = BigInt(addedBytes) * BigInt(remainingSeconds);
+    const alignByteSeconds = grantChanges.reduce(
+      (sum, g) =>
+        sum +
+        BigInt(g.quotaBytes) * BigInt(targetExpiresAt - g.originalExpiresAt),
+      0n,
+    );
+    const baseAmountSats = Math.max(1, ceilSats(baseByteSeconds));
+    const amountSats = Math.max(
+      baseAmountSats,
+      ceilSats(baseByteSeconds + alignByteSeconds),
+    );
+    return {
+      currentUnits: Math.round(currentBytes / this.config.quotaBytesPerUnit),
+      targetUnits,
+      targetExpiresAt,
+      remainingSeconds,
+      addedBytes,
+      baseAmountSats,
+      alignmentAmountSats: amountSats - baseAmountSats,
+      amountSats,
+      grantChanges,
+    };
+  }
+
+  async createUpgradePurchase(
+    pubkey: string,
+    targetUnits: number,
+  ): Promise<StoragePurchaseRecord> {
+    return await withPaymentOperation(
+      this.db,
+      `checkout:${pubkey}`,
+      (persist) => this.createUpgrade(pubkey, targetUnits, persist),
+    );
+  }
+
+  private async createUpgrade(
+    pubkey: string,
+    targetUnits: number,
+    persist: PersistPayment,
+  ): Promise<StoragePurchaseRecord> {
+    const now = this.now();
+    const preview = await this.previewUpgrade(pubkey, targetUnits, now);
+    const existing = await findPendingStorageUpgradePurchase(
+      this.db,
+      pubkey,
+      targetUnits,
+      preview.targetExpiresAt,
+      now,
+    );
+    if (existing) return existing;
+
+    await this.assertOpenPurchaseCapacity(pubkey, now);
+    await consumePaymentRateLimit(this.db, "quote", pubkey);
+    const quote = await this.payments.createQuote(
+      preview.amountSats,
+      `Fanfares Blossom: upgrade to ${targetUnits} GB storage`,
+    );
+    this.assertQuoteTerms(quote, preview.amountSats);
+    const addedUnits = targetUnits - preview.currentUnits;
+    const purchase: StoragePurchaseRecord = {
+      id: ulid(),
+      pubkey,
+      units: Math.max(1, addedUnits),
+      quotaBytes: preview.addedBytes,
+      durationSeconds: preview.remainingSeconds,
+      amountSats: preview.amountSats,
+      invoice: quote.invoice,
+      providerQuoteId: quote.providerQuoteId,
+      state: "pending",
+      invoiceExpires: quote.expiresAt,
+      createdAt: now,
+      paidAt: null,
+      creditedAt: null,
+      purchaseType: "upgrade",
+      alignedExpiresAt: preview.targetExpiresAt,
+      baseAmountSats: preview.baseAmountSats,
+      alignmentAmountSats: preview.alignmentAmountSats,
+      targetUnits,
+    };
+    await persist(async (db) => {
+      await insertStorageUpgradePurchase(
+        db,
+        purchase,
+        preview.targetExpiresAt,
+        targetUnits,
+        preview.grantChanges,
+      );
+      await db.execute({
+        sql:
+          "INSERT INTO storage_purchase_providers (purchase_id, mint_url) VALUES (?, ?)",
+        args: [purchase.id, this.config.cashu.mintUrl],
+      });
+    });
+    return purchase;
+  }
+
+  /**
+   * Picks the checkout that covers an upload needing `shortfallBytes` more
+   * quota: with packages, the smallest package (or upgrade) that fits; without,
+   * the exact number of units for one year. Returns null when even the largest
+   * option cannot cover it.
+   */
+  async purchaseForShortfall(
+    pubkey: string,
+    shortfallBytes: number,
+  ): Promise<{ purchase: StoragePurchaseRecord; units: number } | null> {
+    const unit = this.config.quotaBytesPerUnit;
+    if (this.packageUnits.length === 0) {
+      const units = Math.ceil(shortfallBytes / unit);
+      if (units > this.config.maxUnitsPerPurchase) return null;
+      return { purchase: await this.getOrCreatePurchase(pubkey, units), units };
+    }
+    const current = await this.getPackage(pubkey);
+    const neededUnits = Math.ceil(
+      ((current?.quotaBytes ?? 0) + shortfallBytes) / unit,
+    );
+    const target = this.packageUnits.find((units) => units >= neededUnits);
+    if (target === undefined) return null;
+    const purchase = current
+      ? await this.createUpgradePurchase(pubkey, target)
+      : await this.getOrCreatePurchase(pubkey, target);
+    return { purchase, units: target };
   }
 
   async getOrCreatePurchase(
@@ -166,6 +383,16 @@ export class PaidStorageService {
   ): Promise<StoragePurchaseRecord> {
     if (!this.enabled) throw new Error("Paid storage is disabled");
     const now = this.now();
+    if (this.packageUnits.length > 0) {
+      if (!this.packageUnits.includes(storageUnits)) {
+        throw new RangeError("Choose one of the offered storage packages");
+      }
+      if ((await listActiveStorageGrants(this.db, pubkey, now)).length > 0) {
+        throw new RangeError(
+          "You already have a storage package; extend or upgrade it instead",
+        );
+      }
+    }
     const preview = await this.previewPurchase(
       pubkey,
       storageUnits,
@@ -795,6 +1022,11 @@ export class PaidStorageService {
 
   private now(): number {
     return Math.floor(Date.now() / 1000);
+  }
+
+  /** Offered package sizes, ascending and de-duplicated. */
+  private get packageUnits(): number[] {
+    return [...new Set(this.config.packageUnits)].sort((a, b) => a - b);
   }
 
   private get durationSecondsPerYear(): number {

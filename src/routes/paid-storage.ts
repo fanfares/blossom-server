@@ -28,9 +28,10 @@ export function buildPaidStorageRouter(
     if (auth instanceof Response) return auth;
 
     await service.processPendingPurchases(100, auth.pubkey);
-    const [quota, grants, blobs] = await Promise.all([
+    const [quota, grants, storagePackage, blobs] = await Promise.all([
       service.getQuota(auth.pubkey),
       service.getActiveGrants(auth.pubkey),
+      service.getPackage(auth.pubkey),
       listBlobsByPubkey(db, auth.pubkey, { limit: 1000 }),
     ]);
     const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
@@ -40,6 +41,7 @@ export function buildPaidStorageRouter(
       plan: service.plan,
       quota,
       grants,
+      package: storagePackage,
       files: blobs.map((blob) => ({
         url: getBlobUrl(blob.sha256, blob.type, baseUrl),
         sha256: blob.sha256,
@@ -67,10 +69,17 @@ export function buildPaidStorageRouter(
     if (auth instanceof Response) return auth;
     try {
       const body = await ctx.req.json<{
+        purchaseType?: "new" | "extension" | "upgrade";
         storageUnits?: number;
+        targetUnits?: number;
         durationYears?: number;
         alignExpiry?: boolean;
       }>();
+      if (body.purchaseType === "upgrade") {
+        return ctx.json(
+          await service.previewUpgrade(auth.pubkey, body.targetUnits ?? 0),
+        );
+      }
       if (
         body.alignExpiry !== undefined && typeof body.alignExpiry !== "boolean"
       ) {
@@ -109,20 +118,23 @@ export function buildPaidStorageRouter(
       throw err;
     }
 
-    let purchaseType: "new" | "extension" = "new";
+    let purchaseType: "new" | "extension" | "upgrade" = "new";
     let storageUnits = 1;
+    let targetUnits = 0;
     let durationYears = 1;
     let alignExpiry = false;
     try {
       const body = await ctx.req.json<{
-        purchaseType?: "new" | "extension";
+        purchaseType?: "new" | "extension" | "upgrade";
         storageUnits?: number;
+        targetUnits?: number;
         durationYears?: number;
         units?: number;
         alignExpiry?: boolean;
       }>();
       purchaseType = body.purchaseType ?? "new";
       storageUnits = body.storageUnits ?? body.units ?? 1;
+      targetUnits = body.targetUnits ?? 0;
       durationYears = body.durationYears ?? 1;
       alignExpiry = body.alignExpiry ?? false;
     } catch {
@@ -130,13 +142,16 @@ export function buildPaidStorageRouter(
     }
 
     try {
-      if (purchaseType !== "new" && purchaseType !== "extension") {
+      if (
+        purchaseType !== "new" && purchaseType !== "extension" &&
+        purchaseType !== "upgrade"
+      ) {
         return errorResponse(ctx, 400, "Invalid storage purchase type");
       }
       if (typeof alignExpiry !== "boolean") {
         return errorResponse(ctx, 400, "alignExpiry must be a boolean");
       }
-      if (purchaseType === "extension" && alignExpiry) {
+      if (purchaseType !== "new" && alignExpiry) {
         return errorResponse(
           ctx,
           400,
@@ -145,6 +160,8 @@ export function buildPaidStorageRouter(
       }
       const purchase = purchaseType === "extension"
         ? await service.createExtensionPurchase(auth.pubkey, durationYears)
+        : purchaseType === "upgrade"
+        ? await service.createUpgradePurchase(auth.pubkey, targetUnits)
         : await service.getOrCreatePurchase(
           auth.pubkey,
           storageUnits,
@@ -215,9 +232,11 @@ function toPublicPurchase(
     purchaseType: purchase.purchaseType,
     units: purchase.units,
     storageUnits: purchase.units,
-    durationYears: Math.round(
+    // An upgrade runs to the existing expiry rather than for whole years.
+    durationYears: purchase.purchaseType === "upgrade" ? 0 : Math.round(
       purchase.durationSeconds / (durationDays * 24 * 60 * 60),
     ),
+    targetUnits: purchase.targetUnits ?? null,
     quotaBytes: purchase.quotaBytes,
     amountSats: purchase.amountSats,
     invoice: purchase.invoice,

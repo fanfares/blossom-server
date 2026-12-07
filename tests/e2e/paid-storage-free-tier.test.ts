@@ -274,3 +274,180 @@ Deno.test({
     });
   },
 });
+
+function storageRequest(
+  path: string,
+  body?: Record<string, unknown>,
+): Request {
+  return new Request(`http://localhost${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      Authorization: authorization(secretKey, "storage"),
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+const PACKAGES = { packageUnits: [5, 10, 20], maxUnitsPerPurchase: 100 };
+
+Deno.test({
+  name: "packages: buy one, refuse a second, upgrade prorated, extend",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    await withApp(PACKAGES, async ({ app, payments }) => {
+      const plan = await (await app.fetch(
+        new Request("http://localhost/storage/plan"),
+      )).json();
+      assertEquals(
+        plan.packages.map((p: { units: number }) => p.units),
+        [5, 10, 20],
+      );
+      assertEquals(plan.packages[0].priceSatsPerYear, 125);
+
+      // Only offered sizes can be bought.
+      const odd = await app.fetch(
+        storageRequest("/storage/purchases", {
+          storageUnits: 7,
+          durationYears: 1,
+        }),
+      );
+      assertEquals(odd.status, 400);
+
+      const bought = await (await app.fetch(
+        storageRequest("/storage/purchases", {
+          storageUnits: 5,
+          durationYears: 1,
+        }),
+      )).json();
+      assertEquals(bought.amountSats, 125);
+      payments.paidQuotes.add("free-tier-quote-1");
+      await app.fetch(storageRequest(`/storage/purchases/${bought.id}`));
+
+      const account = await (await app.fetch(
+        storageRequest("/storage/account"),
+      )).json();
+      assertEquals(account.package.units, 5);
+      assertEquals(account.package.aligned, true);
+
+      // A second package would stack; the buyer must extend or upgrade.
+      const second = await app.fetch(
+        storageRequest("/storage/purchases", {
+          storageUnits: 10,
+          durationYears: 1,
+        }),
+      );
+      assertEquals(second.status, 400);
+
+      // Smaller or equal is not an upgrade.
+      const sideways = await app.fetch(
+        storageRequest("/storage/purchases/preview", {
+          purchaseType: "upgrade",
+          targetUnits: 5,
+        }),
+      );
+      assertEquals(sideways.status, 400);
+
+      // Upgrading 5 -> 10 with (almost) a full year left costs 5 more units
+      // for that year: 125 sats.
+      const preview = await (await app.fetch(
+        storageRequest("/storage/purchases/preview", {
+          purchaseType: "upgrade",
+          targetUnits: 10,
+        }),
+      )).json();
+      assertEquals(preview.currentUnits, 5);
+      assertEquals(preview.amountSats, 125);
+      assertEquals(preview.targetExpiresAt, account.package.expiresAt);
+
+      const upgrade = await (await app.fetch(
+        storageRequest("/storage/purchases", {
+          purchaseType: "upgrade",
+          targetUnits: 10,
+        }),
+      )).json();
+      assertEquals(upgrade.purchaseType, "upgrade");
+      assertEquals(upgrade.targetUnits, 10);
+      assertEquals(upgrade.durationYears, 0);
+      assertEquals(upgrade.amountSats, 125);
+
+      // Retrying reuses the open upgrade invoice.
+      const again = await (await app.fetch(
+        storageRequest("/storage/purchases", {
+          purchaseType: "upgrade",
+          targetUnits: 10,
+        }),
+      )).json();
+      assertEquals(again.id, upgrade.id);
+
+      payments.paidQuotes.add("free-tier-quote-2");
+      await app.fetch(storageRequest(`/storage/purchases/${upgrade.id}`));
+      const upgraded = await (await app.fetch(
+        storageRequest("/storage/account"),
+      )).json();
+      assertEquals(upgraded.package.units, 10);
+      assertEquals(upgraded.package.expiresAt, account.package.expiresAt);
+      assertEquals(upgraded.package.aligned, true);
+
+      // Extending the 10 GB package by 2 years: 10 * 2 * 25 sats.
+      const extension = await (await app.fetch(
+        storageRequest("/storage/purchases", {
+          purchaseType: "extension",
+          durationYears: 2,
+        }),
+      )).json();
+      assertEquals(extension.amountSats, 500);
+      payments.paidQuotes.add("free-tier-quote-3");
+      await app.fetch(storageRequest(`/storage/purchases/${extension.id}`));
+      const extended = await (await app.fetch(
+        storageRequest("/storage/account"),
+      )).json();
+      assertEquals(extended.package.units, 10);
+      assertEquals(
+        extended.package.expiresAt,
+        account.package.expiresAt + 2 * 365 * 24 * 60 * 60,
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "packages: a too-big upload is offered the smallest package, then an upgrade",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    await withApp(PACKAGES, async ({ app, db, payments }) => {
+      // Units are 1000 bytes here; 3000 bytes already stored, no package.
+      await insertBlob(db, {
+        sha256: "c".repeat(64),
+        size: 3000,
+        type: "text/plain",
+        uploaded: Math.floor(Date.now() / 1000),
+      }, getPublicKey(secretKey));
+      const first = await put(app, secretKey, "hello");
+      assertEquals(first.status, 402);
+      // 3005 bytes needed: the 5-unit package (5 * 25 sats).
+      assertEquals(first.headers.get("X-Lightning"), "lnbc-125-1");
+
+      payments.paidQuotes.add("free-tier-quote-1");
+      assertEquals((await put(app, secretKey, "hello")).status, 201);
+
+      // Now 3005 of 5000 used; 2500 more bytes needs the 10-unit package.
+      await insertBlob(db, {
+        sha256: "d".repeat(64),
+        size: 2500,
+        type: "text/plain",
+        uploaded: Math.floor(Date.now() / 1000),
+      }, getPublicKey(secretKey));
+      const second = await put(app, secretKey, "12345678");
+      assertEquals(second.status, 402);
+      assertEquals(
+        second.headers.get("X-Reason"),
+        "Storage payment required: upgrade to the 10 GB package",
+      );
+      assertEquals(second.headers.get("X-Lightning"), "lnbc-125-2");
+    });
+  },
+});

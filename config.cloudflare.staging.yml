@@ -84,6 +84,10 @@ paidStorage:
   # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
   # add to it. Files beyond it need a paid grant.
   freeQuotaBytes: 524288000
+  # One package per buyer, extended or upgraded (prorated to its expiry).
+  packageUnits: [5, 10, 20, 50, 100]
+  # 100 GB for 5 years is the largest checkout.
+  maxUnitsPerPurchase: 500
   priceSats: 5
   maxDurationYears: 5
   cashu:

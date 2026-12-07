@@ -513,6 +513,12 @@ const PaidStorageSchema = z.object({
     .describe(
       "Lightning invoice amount for one unit. The temporary launch price is 20 sats per GiB/year.",
     ),
+  packageUnits: z
+    .array(z.number().int().positive())
+    .default([])
+    .describe(
+      "Fixed package sizes, in units (GiB), offered instead of free-form capacity, e.g. [5, 10, 20, 50, 100]. A buyer holds one package: they can extend it or upgrade to a bigger one (prorated to the current expiry). Empty keeps free-form capacity purchases.",
+    ),
   maxUnitsPerPurchase: z
     .number()
     .int()

@@ -28,6 +28,10 @@ list:
 paidStorage:
   enabled: true
   freeQuotaBytes: 524288000
+  # One package per buyer, extended or upgraded (prorated to its expiry).
+  packageUnits: [5, 10, 20, 50, 100]
+  # 100 GB for 5 years is the largest checkout.
+  maxUnitsPerPurchase: 500
   quotaBytesPerUnit: 1073741824
   durationDays: 365
   priceUsdCents: 100

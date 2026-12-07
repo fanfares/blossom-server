@@ -14,10 +14,12 @@ export interface StoragePurchaseRecord {
   createdAt: number;
   paidAt: number | null;
   creditedAt: number | null;
-  purchaseType: "new" | "extension";
+  purchaseType: "new" | "extension" | "upgrade";
   alignedExpiresAt: number | null;
   baseAmountSats: number;
   alignmentAmountSats: number;
+  /** Package size (in units) an upgrade moves the buyer to; null otherwise. */
+  targetUnits?: number | null;
 }
 
 export interface StorageAlignmentTargetRecord {
@@ -68,6 +70,9 @@ function rowToPurchase(
     alignedExpiresAt: row[14] === null ? null : Number(row[14]),
     baseAmountSats: Number(row[15] ?? row[5]),
     alignmentAmountSats: Number(row[16] ?? 0),
+    targetUnits: row[17] === null || row[17] === undefined
+      ? null
+      : Number(row[17]),
   };
 }
 
@@ -80,13 +85,18 @@ const PURCHASE_SELECT_COLUMNS = `${PURCHASE_COLUMNS},
   CASE WHEN EXISTS (
     SELECT 1 FROM storage_purchase_extensions e
     WHERE e.purchase_id = storage_purchases.id
-  ) THEN 'extension' ELSE 'new' END,
+  ) THEN 'extension' WHEN EXISTS (
+    SELECT 1 FROM storage_purchase_upgrades u
+    WHERE u.purchase_id = storage_purchases.id
+  ) THEN 'upgrade' ELSE 'new' END,
   (SELECT a.target_expires_at FROM storage_purchase_alignments a
    WHERE a.purchase_id = storage_purchases.id),
   COALESCE((SELECT a.base_amount_sats FROM storage_purchase_alignments a
             WHERE a.purchase_id = storage_purchases.id), amount_sats),
   COALESCE((SELECT a.alignment_amount_sats FROM storage_purchase_alignments a
-            WHERE a.purchase_id = storage_purchases.id), 0)
+            WHERE a.purchase_id = storage_purchases.id), 0),
+  (SELECT u.target_units FROM storage_purchase_upgrades u
+   WHERE u.purchase_id = storage_purchases.id)
 `;
 
 function storagePurchaseInsert(purchase: StoragePurchaseRecord) {
@@ -178,6 +188,53 @@ export async function insertStorageAlignedPurchase(
   );
 }
 
+/** Persists a package upgrade: an aligned purchase plus its upgrade marker. */
+export async function insertStorageUpgradePurchase(
+  db: Client,
+  purchase: StoragePurchaseRecord,
+  targetExpiresAt: number,
+  targetUnits: number,
+  targets: StorageAlignmentTargetRecord[],
+): Promise<void> {
+  await insertStorageAlignedPurchase(db, purchase, targetExpiresAt, targets);
+  await db.execute({
+    sql: `INSERT INTO storage_purchase_upgrades (purchase_id, target_units)
+          VALUES (?, ?)`,
+    args: [purchase.id, targetUnits],
+  });
+}
+
+/**
+ * Finds an open upgrade invoice to the same package ending at the same expiry,
+ * so retrying an upgrade reuses its invoice instead of minting a new quote.
+ */
+export async function findPendingStorageUpgradePurchase(
+  db: Client,
+  pubkey: string,
+  targetUnits: number,
+  targetExpiresAt: number,
+  now: number,
+): Promise<StoragePurchaseRecord | null> {
+  const rs = await db.execute({
+    sql: `SELECT ${PURCHASE_SELECT_COLUMNS}
+          FROM storage_purchases
+          WHERE pubkey = ? AND state = 'pending'
+            AND (invoice_expires IS NULL OR invoice_expires > ?)
+            AND EXISTS (
+              SELECT 1 FROM storage_purchase_upgrades u
+              WHERE u.purchase_id = storage_purchases.id AND u.target_units = ?
+            )
+            AND EXISTS (
+              SELECT 1 FROM storage_purchase_alignments a
+              WHERE a.purchase_id = storage_purchases.id
+                AND a.target_expires_at = ?
+            )
+          ORDER BY created_at DESC LIMIT 1`,
+    args: [pubkey, now, targetUnits, targetExpiresAt],
+  });
+  return rs.rows[0] ? rowToPurchase(rs.rows[0]) : null;
+}
+
 export async function getStoragePurchase(
   db: Client,
   id: string,
@@ -238,6 +295,10 @@ export async function findPendingStorageAlignedPurchase(
             AND EXISTS (
               SELECT 1 FROM storage_purchase_alignments a
               WHERE a.purchase_id = storage_purchases.id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM storage_purchase_upgrades u
+              WHERE u.purchase_id = storage_purchases.id
             )
             AND (invoice_expires IS NULL OR invoice_expires > ?)
           ORDER BY created_at DESC LIMIT 1`,
