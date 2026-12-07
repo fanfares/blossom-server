@@ -15,6 +15,8 @@ type Env = {
   TURSO_AUTH_TOKEN?: string;
   BLOSSOM_PUBLIC_DOMAIN?: string;
   BLOSSOM_ADMIN_PASSWORD?: string;
+  /** How long the container idles before sleeping; previews keep it awake longer. */
+  CONTAINER_SLEEP_AFTER?: string;
   BLOSSOM_APP: DurableObjectNamespace<BlossomAppContainer>;
 };
 
@@ -534,6 +536,9 @@ export class BlossomAppContainer extends Container {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // A branch preview keeps its SQLite and files on the container disk, so
+    // it must not sleep (and lose them) after ten idle minutes.
+    if (env.CONTAINER_SLEEP_AFTER) this.sleepAfter = env.CONTAINER_SLEEP_AFTER;
 
     const envVars: Record<string, string> = {
       CF_ACCOUNT_ID: env.CF_ACCOUNT_ID,
