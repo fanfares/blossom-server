@@ -279,7 +279,9 @@ export class PaidStorageService {
       preview.targetExpiresAt,
       now,
     );
-    if (existing) return existing;
+    // The prorated price falls as the expiry nears; reuse an open invoice only
+    // while it still matches, so the buyer is never charged a stale higher price.
+    if (existing && existing.amountSats === preview.amountSats) return existing;
 
     await this.assertOpenPurchaseCapacity(pubkey, now);
     await consumePaymentRateLimit(this.db, "quote", pubkey);
