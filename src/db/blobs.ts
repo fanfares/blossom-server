@@ -535,13 +535,14 @@ export async function listBlobsByPubkeyAdmin(
   }));
 }
 
-/** Count blobs owned by a specific pubkey. Used by the admin user detail page. */
+/** Count blobs owned by a specific pubkey. Used by the admin user page and GET /storage/account. */
 export async function countBlobsByPubkey(
   db: Client,
   pubkey: string,
 ): Promise<number> {
   const rs = await db.execute({
-    sql: "SELECT COUNT(*) FROM owners WHERE pubkey = ?",
+    sql:
+      "SELECT COUNT(*) FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ?",
     args: [pubkey],
   });
   return (rs.rows[0]?.[0] as number) ?? 0;

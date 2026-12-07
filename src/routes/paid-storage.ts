@@ -2,7 +2,11 @@ import { Hono } from "@hono/hono";
 import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
 import type { Config } from "../config/schema.ts";
-import { listBlobsByPubkey } from "../db/blobs.ts";
+import {
+  type BlobRecord,
+  countBlobsByPubkey,
+  listBlobsByPubkey,
+} from "../db/blobs.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
@@ -27,12 +31,23 @@ export function buildPaidStorageRouter(
     const auth = getStorageAuth(ctx);
     if (auth instanceof Response) return auth;
 
+    // The account carries only the newest page of files (none with files=0,
+    // which the compose pages use for the quota strip); the rest come from
+    // GET /storage/files. It used to send up to 1000 on every load and cut
+    // the list there without saying so.
+    const pageSize = parsePageSize(
+      ctx.req.query("files"),
+      ACCOUNT_FILES_DEFAULT,
+    );
     await service.processPendingPurchases(100, auth.pubkey);
-    const [quota, grants, storagePackage, blobs] = await Promise.all([
+    const [quota, grants, storagePackage, fileCount, page] = await Promise.all([
       service.getQuota(auth.pubkey),
       service.getActiveGrants(auth.pubkey),
       service.getPackage(auth.pubkey),
-      listBlobsByPubkey(db, auth.pubkey, { limit: 1000 }),
+      countBlobsByPubkey(db, auth.pubkey),
+      pageSize > 0
+        ? listFilePage(db, auth.pubkey, pageSize)
+        : Promise.resolve(EMPTY_PAGE),
     ]);
     const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
     return ctx.json({
@@ -42,13 +57,28 @@ export function buildPaidStorageRouter(
       quota,
       grants,
       package: storagePackage,
-      files: blobs.map((blob) => ({
-        url: getBlobUrl(blob.sha256, blob.type, baseUrl),
-        sha256: blob.sha256,
-        size: blob.size,
-        type: blob.type ?? "application/octet-stream",
-        uploaded: blob.uploaded,
-      })),
+      fileCount,
+      files: page.blobs.map((blob) => toPublicFile(blob, baseUrl)),
+      filesCursor: page.nextCursor,
+    });
+  });
+
+  app.get("/storage/files", async (ctx) => {
+    const auth = getStorageAuth(ctx);
+    if (auth instanceof Response) return auth;
+    const cursor = ctx.req.query("cursor");
+    if (cursor !== undefined && !/^[0-9a-f]{64}$/.test(cursor)) {
+      return errorResponse(ctx, 400, "cursor must be a lowercase sha256");
+    }
+    const pageSize = Math.max(
+      1,
+      parsePageSize(ctx.req.query("limit"), FILES_PAGE_DEFAULT),
+    );
+    const page = await listFilePage(db, auth.pubkey, pageSize, cursor);
+    const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
+    return ctx.json({
+      files: page.blobs.map((blob) => toPublicFile(blob, baseUrl)),
+      nextCursor: page.nextCursor,
     });
   });
 
@@ -208,6 +238,53 @@ export function buildPaidStorageRouter(
   });
 
   return app;
+}
+
+/** Files sent with the account by default, and per /storage/files page. */
+const ACCOUNT_FILES_DEFAULT = 50;
+const FILES_PAGE_DEFAULT = 50;
+const FILES_PAGE_MAX = 200;
+const EMPTY_PAGE = {
+  blobs: [] as BlobRecord[],
+  nextCursor: null as string | null,
+};
+
+/** A page size from a query value: an integer from 0 to FILES_PAGE_MAX, else the fallback. */
+function parsePageSize(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || !/^\d+$/.test(raw)) return fallback;
+  return Math.min(Number(raw), FILES_PAGE_MAX);
+}
+
+/**
+ * One page of a pubkey's files, newest first. Asks for one extra row so the
+ * cursor is null exactly when nothing follows.
+ */
+async function listFilePage(
+  db: Client,
+  pubkey: string,
+  limit: number,
+  cursor?: string,
+): Promise<{ blobs: BlobRecord[]; nextCursor: string | null }> {
+  const rows = await listBlobsByPubkey(db, pubkey, {
+    limit: limit + 1,
+    cursor,
+  });
+  const blobs = rows.slice(0, limit);
+  return {
+    blobs,
+    nextCursor: rows.length > limit ? blobs[blobs.length - 1].sha256 : null,
+  };
+}
+
+/** The public descriptor for one stored file. */
+function toPublicFile(blob: BlobRecord, baseUrl: string) {
+  return {
+    url: getBlobUrl(blob.sha256, blob.type, baseUrl),
+    sha256: blob.sha256,
+    size: blob.size,
+    type: blob.type ?? "application/octet-stream",
+    uploaded: blob.uploaded,
+  };
 }
 
 function getStorageAuth(
