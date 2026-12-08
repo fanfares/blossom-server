@@ -24,7 +24,13 @@ export function buildPaidStorageRouter(
 
   app.get(
     "/storage/plan",
-    (ctx) => ctx.json({ enabled: service.enabled, ...service.plan }),
+    (ctx) =>
+      ctx.json({
+        enabled: service.enabled,
+        ...service.plan,
+        // Tells a test deployment's page to offer "Reset my storage".
+        ...(config.paidStorage.previewReset ? { previewReset: true } : {}),
+      }),
   );
 
   app.get("/storage/account", async (ctx) => {

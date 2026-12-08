@@ -88,9 +88,12 @@ paidStorage:
   # until migrations, reconciliation, mint health, and legacy-user quota
   # policy are verified; nothing in this file ever deploys to production.
   enabled: true
-  # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
+  # Every uploader gets 500 MB (500 MiB) free; paid grants
   # add to it. Files beyond it need a paid grant.
   freeQuotaBytes: 524288000
+  # PREVIEW ONLY: POST /storage/reset and the page's "Reset my storage" button,
+  # so the same account can buy again. Never set this on staging or production.
+  previewReset: true
   # One package per buyer, extended or upgraded (prorated to its expiry).
   packageUnits: [5, 10, 20, 50, 100]
   # 100 GB for 5 years is the largest checkout.
@@ -110,9 +113,10 @@ paidStorage:
       - https://mint.21linz.at
       - https://mint.chorus.community
   treasury:
-    # PREVIEW: like staging, forward settled test payments to the test wallet.
+    # PREVIEW: forward settled test payments to the tester's own wallet, not
+    # the staging one. Staging and production keep their own address.
     enabled: true
-    lightningAddress: fanfares@rizful.com
+    lightningAddress: iefan@walletofsatoshi.com
     retryIntervalSeconds: 60
 
 media:

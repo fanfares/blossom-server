@@ -26,6 +26,7 @@ import { buildDeleteRouter } from "./delete.ts";
 import { buildListRouter } from "./list.ts";
 import { buildReportRouter } from "./report.ts";
 import { buildPaidStorageRouter } from "./paid-storage.ts";
+import { buildPreviewResetRouter } from "./preview-reset.ts";
 import { PaidStorageService } from "../paid-storage/service.ts";
 import type { LightningQuoteProvider } from "../payments/cashu.ts";
 import type { TreasuryForwarder } from "../payments/treasury.ts";
@@ -73,6 +74,10 @@ export function buildBlossomRouter(
 
   // Fanfares annual quota extension. Mounted before the blob catch-all.
   app.route("/", buildPaidStorageRouter(db, config, paidStorage));
+  // Test deployments only: lets an account wipe its own storage to retry checkout.
+  if (config.paidStorage.enabled && config.paidStorage.previewReset) {
+    app.route("/", buildPreviewResetRouter(db, storage, paidStorage));
+  }
 
   // BUD-02 + BUD-06: PUT /upload, HEAD /upload
   // Mounted before blob catch-all so HEAD /upload is not caught by /:sha256.
