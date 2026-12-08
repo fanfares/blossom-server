@@ -168,6 +168,16 @@ export class CashuPaymentProvider implements LightningQuoteProvider {
       this.operationTimeoutMs,
       "Cashu quote creation",
     );
+    // cashu-ts only checks that a locked quote carries some pubkey. A quote
+    // locked to any other key could never be claimed by the treasury, so the
+    // buyer's payment would be stranded: refuse it and try the next mint.
+    if (
+      lock &&
+      String((quote as { pubkey?: unknown }).pubkey ?? "").toLowerCase() !==
+        lock.toLowerCase()
+    ) {
+      throw new Error("Cashu mint locked the quote to a different key");
+    }
     return {
       providerQuoteId: String(quote.quote),
       invoice: String(quote.request),

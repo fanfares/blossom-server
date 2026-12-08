@@ -115,6 +115,8 @@ Deno.test("mint ask budget: a definite answer (4xx) never pauses the mint", asyn
 function fakeWallet(options: {
   fails?: boolean;
   nut20?: boolean;
+  /** Pubkey the mint reports on a locked quote; defaults to the one asked for. */
+  lockedTo?: string;
   state?: string;
   calls: string[];
   mintUrl: string;
@@ -144,7 +146,7 @@ function fakeWallet(options: {
         expiry: 9,
         amount,
         unit: "sat",
-        pubkey,
+        pubkey: options.lockedTo ?? pubkey,
       });
     },
     checkMintQuoteBolt11(quote: string) {
@@ -192,6 +194,35 @@ Deno.test("payment provider falls back down the mint list and locks quotes where
   calls.length = 0;
   await provider.checkQuote("q-locked", MINT_B);
   assertEquals(calls, [`${MINT_B} check q-locked`]);
+});
+
+Deno.test("payment provider refuses a quote the mint locked to a different key", async () => {
+  const calls: string[] = [];
+  const provider = new CashuPaymentProvider(
+    [MINT_A, MINT_B],
+    (url) =>
+      url === MINT_A
+        ? fakeWallet({ nut20: true, lockedTo: "03ff", calls, mintUrl: MINT_A })
+        : fakeWallet({ nut20: true, calls, mintUrl: MINT_B }),
+  );
+  // The treasury could never claim a quote locked to someone else's key, so
+  // the buyer's payment would be stranded there: fall back to the next mint.
+  const quote = await provider.createQuote(20, "storage", {
+    lockPubkey: "02ab",
+  });
+  assertEquals(quote.mintUrl, MINT_B);
+  assertEquals(quote.locked, true);
+  assertEquals(calls, [`${MINT_A} locked 02ab`, `${MINT_B} locked 02ab`]);
+
+  // Case alone is not a different key.
+  const sameKey = new CashuPaymentProvider(
+    [MINT_A],
+    () => fakeWallet({ nut20: true, lockedTo: "02AB", calls, mintUrl: MINT_A }),
+  );
+  assertEquals(
+    (await sameKey.createQuote(20, "storage", { lockPubkey: "02ab" })).mintUrl,
+    MINT_A,
+  );
 });
 
 Deno.test("payment provider tries resting mints rather than failing when none is healthy", async () => {
