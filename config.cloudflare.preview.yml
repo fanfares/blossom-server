@@ -51,12 +51,11 @@ upload:
 # the same list the Fanfares API gates early access on, and the same list the
 # compose UI already checks client-side. Reads stay open for buyers.
 #
-# PREVIEW: switched OFF so any Nostr key, guests included, can buy storage and
-# upload while the storage flow is tested with different users. The allowlist
-# gates both purchases and uploads, so this one line opens both; set it back
-# to true to close the preview again. Staging and production keep it on.
+# PREVIEW: ON, like staging and production. With it off on 2026-12-07 the
+# preview was an open file host on our domain (500 MB free per generated key),
+# and the server now refuses to start that way. Add testers to extraPubkeys.
 uploadAllowlist:
-  enabled: false
+  enabled: true
   listPubkey: d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
   relays:
     - wss://fanfares.nostr1.com
@@ -82,12 +81,9 @@ list:
   requireAuth: false
 
 paidStorage:
-  # STAGING: enabled at a 5-sat unit price so the flow, including the current
-  # 2-sat Minibits forwarding reserve, can be exercised cheaply. The
-  # production config (config.cloudflare.yml) keeps this OFF
-  # until migrations, reconciliation, mint health, and legacy-user quota
-  # policy are verified; nothing in this file ever deploys to production.
+  # PREVIEW: free tier on, sales paused, as in staging and production.
   enabled: true
+  purchasesEnabled: false
   # Every uploader gets 500 MB (500 MiB) free; paid grants
   # add to it. Files beyond it need a paid grant.
   freeQuotaBytes: 524288000
@@ -110,10 +106,10 @@ paidStorage:
       - https://mint.21linz.at
       - https://mint.chorus.community
   treasury:
-    # PREVIEW: forward settled test payments to the tester's own wallet, not
-    # the staging one. Staging and production keep their own address.
-    enabled: true
-    lightningAddress: iefan@walletofsatoshi.com
+    # PREVIEW: off while sales are paused (required by config validation).
+    # Where preview test payments may go is the owner's call; do not point
+    # this at a personal wallet without it.
+    enabled: false
     retryIntervalSeconds: 60
 
 media:
@@ -125,7 +121,7 @@ landing:
   title: "Fanfares Blossom Server (branch preview)"
 
 report:
-  enabled: false
+  enabled: true
 
 dashboard:
   enabled: false

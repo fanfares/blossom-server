@@ -37,6 +37,7 @@ import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
 import { ulid } from "@std/ulid";
 import { getBlob, hasBlob, insertBlob, isOwner } from "../db/blobs.ts";
+import { BLOCKED_UPLOAD_MESSAGE, isBlobBlocked } from "../storage/deletion.ts";
 import { assertUploadAllowed } from "../auth/upload-allowlist.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
@@ -406,6 +407,11 @@ export function buildMirrorRouter(
     const ext = mimeToExt(mimeType);
 
     return await withBlobMutationLock(hash, async () => {
+      // A taken-down file stays down.
+      if (await isBlobBlocked(db, hash)) {
+        await storage.abortWrite(session).catch(() => {});
+        return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+      }
       // --- 14. Dedup guard ---
       if (await hasBlob(db, hash)) {
         await storage.abortWrite(session).catch(() => {});

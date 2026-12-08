@@ -10,6 +10,7 @@
  *   - Beyond staleSeconds, and with no cache at all, writes fail closed (503)
  *   - Enabled without a listPubkey fails closed rather than allowing writes
  *   - Contact-list parsing takes p tags from the newest event; a valid empty list revokes members
+ *   - An empty or collapsed refresh keeps the last good list until it is staleSeconds old
  * @dependencies none; fetcher and clock are injected
  * @type unit | deno
  */
@@ -19,6 +20,7 @@ import { HTTPException } from "@hono/hono/http-exception";
 import {
   createUploadAllowlist,
   fetchContactListPubkeys,
+  isSuspectShrink,
 } from "../../src/auth/upload-allowlist.ts";
 import type { UploadAllowlistConfig } from "../../src/config/schema.ts";
 
@@ -274,4 +276,96 @@ Deno.test("contact lists reject forged signatures, wrong authors, and wrong kind
     ...(await fetchContactListPubkeys(config, pool([valid, empty]))),
   ], []);
   await assertRejects(() => fetchContactListPubkeys(config, pool([forged])));
+});
+
+/** n distinct hex pubkeys starting from `start`. */
+function keys(n: number, start = 0): Set<string> {
+  return new Set(
+    Array.from(
+      { length: n },
+      (_, i) => (start + i).toString(16).padStart(64, "0"),
+    ),
+  );
+}
+
+Deno.test("isSuspectShrink flags empty and collapsed lists only", () => {
+  assertEquals(isSuspectShrink(new Set(), new Set()), false);
+  assertEquals(isSuspectShrink(keys(3), new Set()), true);
+  // Small lists may shrink freely (one unfollow is not an incident).
+  assertEquals(isSuspectShrink(keys(3), keys(1)), false);
+  assertEquals(isSuspectShrink(keys(290), keys(150)), false);
+  assertEquals(isSuspectShrink(keys(290), keys(144)), true);
+  assertEquals(isSuspectShrink(keys(290), keys(400)), false);
+});
+
+Deno.test("a wiped curator list keeps the last good list, then gives way after staleSeconds", async () => {
+  let clock = 0;
+  const good = keys(290);
+  const goodKey = [...good][0];
+  let next: Set<string> = good;
+  let fetches = 0;
+  const list = createUploadAllowlist(
+    makeConfig({ refreshSeconds: 300, staleSeconds: 86_400 }),
+    () => {
+      fetches++;
+      return Promise.resolve(next);
+    },
+    () => clock,
+  );
+  const errors: unknown[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => errors.push(args);
+  try {
+    await list.assertAllowed(goodKey);
+
+    // The account's follow list is wiped by a client bug.
+    next = new Set();
+    clock += 301_000;
+    await list.assertAllowed(goodKey);
+    assertEquals(fetches, 2);
+    assertEquals(errors.length, 1, "the shrink is logged loudly");
+
+    // Still held back on later refreshes inside the stale window, without
+    // asking the relays on every request.
+    clock += 1_000;
+    await list.assertAllowed(goodKey);
+    assertEquals(fetches, 2);
+    clock += 300_000;
+    await list.assertAllowed(goodKey);
+    assertEquals(fetches, 3);
+
+    // A day after the last good list the curator's (empty) list wins.
+    clock = 86_400_000 + 1;
+    let thrown: unknown;
+    try {
+      await list.assertAllowed(goodKey);
+    } catch (error) {
+      thrown = error;
+    }
+    assertStatus(thrown, 403);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+Deno.test("a normal shrink (a few unfollows) applies at once", async () => {
+  let clock = 0;
+  const before = keys(20);
+  const removed = [...before][0];
+  let next: Set<string> = before;
+  const list = createUploadAllowlist(
+    makeConfig(),
+    () => Promise.resolve(next),
+    () => clock,
+  );
+  await list.assertAllowed(removed);
+  next = new Set([...before].slice(1));
+  clock += 301_000;
+  let thrown: unknown;
+  try {
+    await list.assertAllowed(removed);
+  } catch (error) {
+    thrown = error;
+  }
+  assertStatus(thrown, 403);
 });

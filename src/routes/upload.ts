@@ -51,6 +51,7 @@ import {
   type StorageReservationLease,
 } from "../paid-storage/reservation.ts";
 import { withBlobMutationLock } from "../utils/blob-mutation-lock.ts";
+import { BLOCKED_UPLOAD_MESSAGE, isBlobBlocked } from "../storage/deletion.ts";
 
 /** BUD-02 Blob Descriptor */
 interface BlobDescriptor {
@@ -142,6 +143,11 @@ export function buildUploadRouter(
         415,
         `Server does not accept ${xContentType} blobs`,
       );
+    }
+
+    // A taken-down file stays down: refuse before any quota or invoice work.
+    if (xSha256 && (await isBlobBlocked(db, xSha256.toLowerCase()))) {
+      return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
     }
 
     if (paidStorage.enabled && preflightPubkey) {
@@ -296,6 +302,14 @@ export function buildUploadRouter(
         }
         throw err;
       }
+    }
+
+    // A taken-down file stays down (checked again after hashing when the
+    // client did not announce the hash).
+    if (xSha256 && (await isBlobBlocked(db, xSha256))) {
+      await ctx.req.raw.body?.cancel();
+      debug(debugPrefix, `rejected: blocked hash ${xSha256.slice(0, 8)}`);
+      return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
     }
 
     // Derive file extension from MIME type — used for on-disk filename and URL
@@ -517,6 +531,12 @@ export function buildUploadRouter(
       uploaded: now,
     };
     const persistenceError = await withBlobMutationLock(hash, async () => {
+      // Under the hash lock, so a block landing mid-upload still wins.
+      if (await isBlobBlocked(db, hash)) {
+        await storage.abortWrite(session).catch(() => {});
+        await releaseReservation();
+        return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+      }
       // Re-check the authoritative quota after waiting for any same-hash prune.
       if (reservationLease && !(await reservationLease.verify(size))) {
         await storage.abortWrite(session).catch(() => {});
@@ -614,6 +634,19 @@ async function getQuotaPaymentResponse(
     await settlePendingPurchases(paidStorage, pubkey);
   }
 
+  // Sales paused: enforce the quota with a plain refusal. Never size, create
+  // or return an invoice (no X-Lightning), so nothing can be paid.
+  if (!paidStorage.purchasesEnabled) {
+    const quota = await paidStorage.getQuota(pubkey);
+    const free = quota.quotaBytes - quota.usedBytes - quota.reservedBytes;
+    if (requiredBytes <= free) return null;
+    const reason = quotaFullReason(quota, free);
+    return ctx.body(reason, 413, {
+      "Content-Type": "text/plain",
+      "X-Reason": reason,
+    });
+  }
+
   try {
     // Two passes at most: the first may find (and credit) an invoice that was
     // already paid or expire one that lapsed. Either way the next challenge
@@ -684,6 +717,32 @@ async function getQuotaPaymentResponse(
     console.error("Failed to create storage payment challenge:", err);
     return errorResponse(ctx, 502, "Lightning invoice provider unavailable");
   }
+}
+
+/** "500 MB" for whole mebibytes (the size the app calls 500 MB), else bytes. */
+function formatQuotaSize(bytes: number): string {
+  const mib = 1024 * 1024;
+  if (bytes >= mib && bytes % mib === 0) return `${bytes / mib} MB`;
+  return `${bytes} bytes`;
+}
+
+/**
+ * Plain words for an over-quota refusal while storage sales are paused.
+ * "Full" when nothing is left; otherwise the file is simply too big for what
+ * remains.
+ */
+export function quotaFullReason(
+  quota: { freeBytes: number; paidBytes: number },
+  remainingBytes: number,
+): string {
+  const where = quota.paidBytes > 0
+    ? "Your storage on this server"
+    : `Your free ${formatQuotaSize(quota.freeBytes)} on this server`;
+  return remainingBytes <= 0
+    ? `${where} is full`
+    : `This file does not fit in what is left of ${
+      where.charAt(0).toLowerCase() + where.slice(1)
+    }`;
 }
 
 /**

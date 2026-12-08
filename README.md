@@ -156,7 +156,8 @@ directory). Environment variables can be substituted anywhere in the file using
 | `list.enabled`                          | `false`                              | Enable `GET /list/:pubkey` (BUD-02); disabled by default                                                                                                                                                                                     |
 | `list.requireAuth`                      | `false`                              | Require Nostr auth for list requests                                                                                                                                                                                                         |
 | `list.allowListOthers`                  | `true`                               | Allow listing blobs belonging to a different pubkey                                                                                                                                                                                          |
-| `paidStorage.enabled`                   | `false`                              | Require active paid quota for `PUT`/`HEAD /upload`                                                                                                                                                                                           |
+| `paidStorage.enabled`                   | `false`                              | Enforce the quota (free tier plus paid grants) on `PUT`/`HEAD /upload`. The server refuses to start with this on and `uploadAllowlist.enabled` off                                                                                           |
+| `paidStorage.purchasesEnabled`          | `true`                               | Sell storage. `false` keeps the quota but never creates an invoice: purchases answer `403`, over-quota uploads `413` with no `X-Lightning`. Requires `treasury.enabled: false`                                                               |
 | `paidStorage.freeQuotaBytes`            | `0`                                  | Free, non-expiring bytes every uploader gets, added to paid grants                                                                                                                                                                           |
 | `paidStorage.packageUnits`              | `[]`                                 | Fixed package sizes in GiB (one per buyer, extend or upgrade); empty sells any size                                                                                                                                                          |
 | `paidStorage.priceSats`                 | `20`                                 | Temporary Lightning launch price per 1 GiB/year unit                                                                                                                                                                                         |
@@ -399,6 +400,31 @@ storage:
   copies already downloaded cannot be recalled.
 - **Public data.** The gallery, the `/__meta` owner graph and `/list` (when
   enabled) are public. Private files need client-side encryption.
+- **Free tier, sales paused.** Production and staging run `enabled: true`,
+  `purchasesEnabled: false`, `freeQuotaBytes: 524288000` and the treasury off
+  (owner ruling 2026-12-08). Opening sales is a config change that needs the
+  owner's go: `purchasesEnabled: true` plus the treasury with its address.
+- **Allowlist first.** With quotas on, the upload allowlist must be on too;
+  otherwise every generated key is another free 500 MB. `main.ts` refuses to
+  start without it, and there is no override.
+
+## Takedowns
+
+Reports arrive at `PUT /report` and are stored in the `reports` table. When a
+file must go (NCII under the TAKE IT DOWN Act, abuse, a court order):
+
+1. **Block it.** With the dashboard on, use the report's "delete blob" action or
+   `POST /admin/api/blobs/<sha256>/block`. Without it (production), run
+   `deno run --allow-net --allow-read --allow-write --allow-env scripts/block-blob.ts config.cloudflare.yml <sha256> "<report id>"`
+   with the server's database environment. A block hides the blob at once on
+   both read paths, refuses every later upload of the same bytes (an ordinary
+   delete would not: the same file uploaded again comes back at the same URL),
+   and the prune loop removes the stored bytes within a minute.
+2. **Purge the edge cache.** Blob responses are cached for a year. Purge
+   `https://<host>/<sha256>` and every extension it was served with (for example
+   `.jpg`, `.mp4`) in Cloudflare (Caching, Purge by URL), or through the API's
+   `purge_cache` with `files`.
+3. **Record it**: the date, the report, who decided, and when the purge ran.
 
 ## Authentication (BUD-11)
 
@@ -465,23 +491,30 @@ Example event (before signing):
 | ------ | --------- | ---- | ------------------------------------------------------------------------- |
 | `PUT`  | `/report` | None | Submit a NIP-56 kind:1984 Nostr event to flag a blob for operator review. |
 
+A report body is at most 64 KB and names at most 20 blobs; its text is stored
+cut to 2000 characters.
+
 ### Paid Storage Account Extension
 
 These endpoints use BUD-11 kind `24242` authorization with `t=storage`. They add
 annual account quotas on top of standard Blossom upload and list behavior:
 
-| Method | Path                     | Description                                                  |
-| ------ | ------------------------ | ------------------------------------------------------------ |
-| `GET`  | `/storage/plan`          | Public configured price, quota, and duration                 |
-| `GET`  | `/storage/account`       | Signed account quota, usage, expiry, and uploaded file list  |
-| `POST` | `/storage/purchases`     | Create a capacity-duration or active-grant extension invoice |
-| `GET`  | `/storage/purchases/:id` | Verify settlement and idempotently credit the annual grant   |
+| Method | Path                     | Description                                                                                                                                                           |
+| ------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/storage/plan`          | Public configured price, quota, duration and `purchasesEnabled`                                                                                                       |
+| `GET`  | `/storage/account`       | Signed account quota, usage, expiry, file list, `purchasesEnabled` and `canUpload` (whether this key passes the upload allowlist; `null` if it cannot be checked now) |
+| `POST` | `/storage/purchases`     | Create a capacity-duration or active-grant extension invoice                                                                                                          |
+| `GET`  | `/storage/purchases/:id` | Verify settlement and idempotently credit the annual grant                                                                                                            |
 
 When quota is insufficient, `HEAD /upload` and `PUT /upload` return `402` with
 the BUD-07 `X-Lightning` invoice plus `X-Storage-Payment-Id` and
-`X-Storage-Purchase-Url`. Upload reservations expire automatically and prevent
-parallel uploads from overspending one account. Blob usage is the sum of blobs
-owned by the authenticated pubkey; deleting ownership returns that capacity.
+`X-Storage-Purchase-Url`. While sales are paused (`purchasesEnabled: false`)
+they return `413` with an `X-Reason` such as "Your free 500 MB on this server is
+full" and no invoice, and every `POST /storage/purchases` and
+`/storage/purchases/preview` returns `403` "Storage purchases are paused" before
+any mint is asked. Upload reservations expire automatically and prevent parallel
+uploads from overspending one account. Blob usage is the sum of blobs owned by
+the authenticated pubkey; deleting ownership returns that capacity.
 
 New capacity purchases separate storage size from time. For example,
 `{ "purchaseType": "new", "storageUnits": 2, "durationYears": 3 }` reserves 2

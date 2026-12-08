@@ -38,7 +38,34 @@ export interface UploadAllowlist {
 
 interface CachedList {
   pubkeys: Set<string>;
+  /** When this list was last accepted as good. */
   fetchedAtMs: number;
+  /** When the relays were last asked, accepted or not (paces refreshes). */
+  checkedAtMs: number;
+}
+
+/**
+ * A fresh list this much smaller than the last good one (or empty) is held
+ * back as suspect. Wiped contact lists are a common nostr client failure, and
+ * accepting one would lock every creator out at once.
+ */
+const SUSPECT_SHRINK_RATIO = 0.5;
+/** Lists smaller than this may shrink freely; only empty ones are suspect. */
+const SUSPECT_MIN_PREVIOUS = 10;
+
+/**
+ * True when `next` looks like an accidental wipe of `previous`: empty, or
+ * less than half its size once the list is big enough for that to mean
+ * something.
+ */
+export function isSuspectShrink(
+  previous: Set<string>,
+  next: Set<string>,
+): boolean {
+  if (previous.size === 0) return false;
+  if (next.size === 0) return true;
+  return previous.size >= SUSPECT_MIN_PREVIOUS &&
+    next.size < previous.size * SUSPECT_SHRINK_RATIO;
 }
 
 /**
@@ -137,14 +164,30 @@ export function createUploadAllowlist(
    */
   async function resolveList(): Promise<Set<string>> {
     const nowMs = now();
-    if (cached && nowMs - cached.fetchedAtMs < config.refreshSeconds * 1000) {
+    if (cached && nowMs - cached.checkedAtMs < config.refreshSeconds * 1000) {
       return cached.pubkeys;
     }
 
     if (!inFlight) {
       inFlight = fetcher()
         .then((pubkeys) => {
-          cached = { pubkeys, fetchedAtMs: now() };
+          const at = now();
+          const previous = cached;
+          // Keep the last good list for up to staleSeconds when the new one
+          // is empty or collapsed; after that the curator's list wins, so a
+          // deliberate cut still takes effect within a day.
+          if (
+            previous && isSuspectShrink(previous.pubkeys, pubkeys) &&
+            at - previous.fetchedAtMs < config.staleSeconds * 1000
+          ) {
+            console.error(
+              `[allowlist] ALERT: the curator contact list shrank from ${previous.pubkeys.size} to ${pubkeys.size} pubkeys. ` +
+                "Keeping the last good list until it is staleSeconds old. Check the curator account's follow list.",
+            );
+            cached = { ...previous, checkedAtMs: at };
+            return previous.pubkeys;
+          }
+          cached = { pubkeys, fetchedAtMs: at, checkedAtMs: at };
           debug("[allowlist]", `refreshed: ${pubkeys.size} pubkeys`);
           return pubkeys;
         })
@@ -235,4 +278,21 @@ export async function assertUploadAllowed(
   }
 
   await singleton.assertAllowed(pubkey);
+}
+
+/**
+ * Replaces the shared enforcer's list source. For tests only: e2e suites use
+ * it to exercise a real 403 refusal without relays. Pass nothing to go back
+ * to relay fetching on the next write.
+ *
+ * @param config Full server config whose allowlist settings apply.
+ * @param fetcher Resolves the allowed set in place of the relays.
+ */
+export function setUploadAllowlistFetcherForTests(
+  config: Config,
+  fetcher?: AllowlistFetcher,
+): void {
+  singleton = fetcher
+    ? createUploadAllowlist(config.uploadAllowlist, fetcher)
+    : undefined;
 }

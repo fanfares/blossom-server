@@ -13,6 +13,7 @@
  */
 
 import { loadConfig } from "./src/config/loader.ts";
+import { assertDeploymentSafe } from "./src/config/deployment-guard.ts";
 import { type DbConfig, initDb } from "./src/db/client.ts";
 import { maybeMigrateLegacyDb } from "./src/db/legacy-migration.ts";
 import type { IBlobStorage } from "./src/storage/interface.ts";
@@ -25,6 +26,9 @@ import { pruneStorage } from "./src/prune/prune.ts";
 
 const configPath = Deno.args[0] ?? "config.yml";
 const config = await loadConfig(configPath);
+// Fail before touching the database: quotas without the write allowlist would
+// give free storage to any generated key.
+assertDeploymentSafe(config);
 
 // Config schema resolves deprecated databasePath into config.database automatically.
 const dbConfig: DbConfig = config.database;

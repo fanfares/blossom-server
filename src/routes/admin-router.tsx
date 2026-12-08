@@ -16,7 +16,8 @@
  *   DELETE /admin/api/blobs/:sha256          → force-delete blob
  *   DELETE /admin/api/users/:pubkey          → delete all blobs owned by pubkey
  *   POST   /admin/api/reports/:id/dismiss    → dismiss report
- *   POST   /admin/api/reports/:id/delete-blob → delete blob + all reports for it
+ *   POST   /admin/api/reports/:id/delete-blob → take the blob down (block) + all reports for it
+ *   POST   /admin/api/blobs/:sha256/block     → take a hash down for good (block + hide)
  */
 
 import { Hono } from "@hono/hono";
@@ -36,7 +37,7 @@ import { RulesPage } from "../admin/rules-page.tsx";
 import { ReportsPage } from "../admin/reports-page.tsx";
 import { ReportDetailPage } from "../admin/report-detail-page.tsx";
 import { withBlobMutationLock } from "../utils/blob-mutation-lock.ts";
-import { deleteStoredBlob } from "../storage/deletion.ts";
+import { blockBlob, deleteStoredBlob } from "../storage/deletion.ts";
 import { lookupRelays$ } from "../admin/nostr-profile.ts";
 
 export function buildAdminRouter(
@@ -151,6 +152,19 @@ export function buildAdminRouter(
     return c.json({ success: true }, 200);
   });
 
+  // POST /api/blobs/:sha256/block: takedown (refuse re-uploads, hide reads)
+  app.post("/api/blobs/:sha256/block", async (c) => {
+    const sha256 = c.req.param("sha256").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      return c.json({ error: "Invalid sha256" }, 400);
+    }
+    const hidden = await withBlobMutationLock(
+      sha256,
+      () => blockBlob(db, sha256, "admin"),
+    );
+    return c.json({ success: true, hidden }, 200);
+  });
+
   // DELETE /api/users/:pubkey — delete all blobs owned by a pubkey
   app.delete("/api/users/:pubkey", async (c) => {
     const pubkey = c.req.param("pubkey");
@@ -206,10 +220,10 @@ export function buildAdminRouter(
 
     const blobHash = report.blob;
     await withBlobMutationLock(blobHash, async () => {
-      const blob = await getBlob(db, blobHash);
-      if (blob) {
-        await deleteStoredBlob(db, storage, blobHash, mimeToExt(blob.type));
-      }
+      // A reported file that is removed is blocked, so nobody can upload the
+      // same bytes again and have it served at the same URL. The prune loop
+      // removes the stored bytes.
+      await blockBlob(db, blobHash, `report:${id}`);
       await deleteReportsByBlob(db, blobHash);
     });
 

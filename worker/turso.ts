@@ -140,8 +140,12 @@ export async function tursoExecute(
   });
 }
 
+// A takedown block (blob_blocks) hides a hash exactly like a tombstone. If the
+// table is missing (container not yet migrated) the query fails and the
+// container answers, which checks both.
 const BLOB_LOOKUP_SQL =
-  `SELECT EXISTS(SELECT 1 FROM blob_deletions WHERE sha256 = ?) AS deleted,
+  `SELECT (EXISTS(SELECT 1 FROM blob_deletions WHERE sha256 = ?)
+          OR EXISTS(SELECT 1 FROM blob_blocks WHERE sha256 = ?)) AS deleted,
        b.size AS size, b.type AS type, b.uploaded AS uploaded
   FROM (SELECT 1) AS one
   LEFT JOIN blobs b ON b.sha256 = ?`;
@@ -161,7 +165,7 @@ export async function tursoBlobLookup(
   const rows = await tursoExecute(
     config,
     BLOB_LOOKUP_SQL,
-    [hash, hash],
+    [hash, hash, hash],
     options,
   );
   const row = rows[0];

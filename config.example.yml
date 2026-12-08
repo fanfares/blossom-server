@@ -220,9 +220,15 @@ list:
 # ---------------------------------------------------------------------------
 
 paidStorage:
-  # When enabled, authenticated uploaders need active storage grants and every
-  # accepted upload is checked against their remaining quota.
+  # When enabled, every accepted upload is checked against the uploader's
+  # quota (the free tier plus active paid grants). The server refuses to start
+  # with this on and uploadAllowlist off.
   enabled: false
+
+  # Sell storage. false keeps the quota but never creates an invoice: purchases
+  # answer 403 "Storage purchases are paused" and an upload over quota answers
+  # 413 with no X-Lightning. Requires treasury.enabled: false.
+  purchasesEnabled: true
 
   # $1 display price for 1 GiB lasting 365 days. The temporary Lightning launch
   # price is 20 sats per unit and can be changed independently later.

@@ -19,10 +19,19 @@ import { verifyEvent } from "nostr-tools/pure";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import { insertReport, REPORT_TYPES } from "../db/reports.ts";
+import { readBoundedJson } from "../utils/http-body.ts";
 import type { ReportType } from "../db/reports.ts";
 
 /** 64 lowercase hex chars — matches a valid SHA-256 digest. */
 const SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Bounds for an endpoint any key can call: reports are durable rows in the
+ * server database, so one request must not be able to write without limit.
+ */
+const MAX_REPORT_BODY_BYTES = 64 * 1024;
+const MAX_REPORT_X_TAGS = 20;
+const MAX_REPORT_CONTENT_CHARS = 2000;
 
 export function buildReportRouter(
   db: Client,
@@ -32,9 +41,18 @@ export function buildReportRouter(
   // ── PUT /report ─────────────────────────────────────────────────────────────
   app.put("/report", async (ctx) => {
     // ── 1. Parse body as JSON ─────────────────────────────────────────────────
+    const declared = Number(ctx.req.header("content-length") ?? "0");
+    if (declared > MAX_REPORT_BODY_BYTES) {
+      await ctx.req.raw.body?.cancel();
+      return errorResponse(ctx, 413, "Report body is larger than 64 KB");
+    }
     let body: unknown;
     try {
-      body = await ctx.req.json();
+      // Bounded even without a Content-Length (chunked bodies).
+      body = await readBoundedJson(
+        new Response(ctx.req.raw.body),
+        MAX_REPORT_BODY_BYTES,
+      );
     } catch {
       return errorResponse(ctx, 400, "Request body must be valid JSON");
     }
@@ -89,11 +107,20 @@ export function buildReportRouter(
         "Report event must contain at least one x tag",
       );
     }
+    if (xTags.length > MAX_REPORT_X_TAGS) {
+      return errorResponse(
+        ctx,
+        400,
+        `Report event may name at most ${MAX_REPORT_X_TAGS} blobs`,
+      );
+    }
 
     // ── 7. Validate each hash and insert rows ─────────────────────────────────
     const eventId = event.id as string;
     const reporter = event.pubkey as string;
-    const content = typeof event.content === "string" ? event.content : "";
+    const content = typeof event.content === "string"
+      ? event.content.slice(0, MAX_REPORT_CONTENT_CHARS)
+      : "";
     const created = event.created_at as number;
 
     const invalidHashes = xTags.filter((t) => !SHA256_RE.test(t[1]));

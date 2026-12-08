@@ -67,18 +67,20 @@ list:
   requireAuth: false
 
 paidStorage:
-  # Enable only after migrations, reconciliation, mint health, and legacy-user
-  # quota policy have been verified in production.
-  enabled: false
-  # The product the Fanfares storage page sells, the same as staging, so that
-  # switching `enabled` on (with the treasury below) is the whole cutover.
-  # Without these the server would fall back to free-form units with no free
-  # tier, which the storage page does not offer.
+  # FREE TIER ON, SALES PAUSED (owner ruling 2026-12-08: 500 MB free per
+  # creator, no charging until the LLC is ready). `enabled` enforces the quota;
+  # `purchasesEnabled: false` means no invoice is ever created: purchases are
+  # refused with 403 and an upload over the free 500 MB gets a 413 with no
+  # X-Lightning. Turning sales on later is `purchasesEnabled: true` plus the
+  # treasury below, and needs the owner's go.
+  enabled: true
+  purchasesEnabled: false
   # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
-  # add to it. Files beyond it need a paid grant. Before enabling, check how
-  # many existing uploaders already use more than this: their uploads will need
-  # a package from the first upload after the cutover.
+  # add to it. The startup guard refuses to run with quotas on and the upload
+  # allowlist off, so the free tier never becomes free storage for any key.
   freeQuotaBytes: 524288000
+  # The product the Fanfares storage page will sell once sales open, the same
+  # as staging. Unused while purchasesEnabled is false.
   # One package per buyer, extended or upgraded (prorated to its expiry).
   packageUnits: [5, 10, 20, 50, 100]
   # 100 GB for 5 years is the largest checkout.
@@ -97,9 +99,9 @@ paidStorage:
       - https://mint.21linz.at
       - https://mint.chorus.community
   treasury:
-    # Enabling requires an explicit lightningAddress (config validation fails
-    # closed without one). The revenue destination is an operator decision;
-    # never pre-fill it here.
+    # Must stay off while purchasesEnabled is false (config validation fails
+    # otherwise). Enabling requires an explicit lightningAddress. The revenue
+    # destination is an operator decision; never pre-fill it here.
     enabled: false
     retryIntervalSeconds: 60
 
@@ -110,8 +112,10 @@ landing:
   enabled: true
   title: "Fanfares Blossom Server"
 
+# BUD-09 reports stay on: the TAKE IT DOWN / NCII duty applies now. Removed
+# files are blocked for good with scripts/block-blob.ts (README, "Takedowns").
 report:
-  enabled: false
+  enabled: true
 
 dashboard:
   enabled: false

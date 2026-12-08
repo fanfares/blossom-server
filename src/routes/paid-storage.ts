@@ -10,7 +10,10 @@ import {
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
-import type { PaidStorageService } from "../paid-storage/service.ts";
+import {
+  type PaidStorageService,
+  PurchasesUnavailableError,
+} from "../paid-storage/service.ts";
 import { PaymentThrottledError } from "../payments/operation-lock.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { assertUploadAllowed } from "../auth/upload-allowlist.ts";
@@ -25,6 +28,8 @@ export function buildPaidStorageRouter(
 
   app.get(
     "/storage/plan",
+    // `purchasesEnabled` (inside the plan) is false while sales are paused:
+    // the free tier is enforced but nothing can be bought.
     (ctx) => ctx.json({ enabled: service.enabled, ...service.plan }),
   );
 
@@ -53,6 +58,11 @@ export function buildPaidStorageRouter(
     const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
     return ctx.json({
       enabled: service.enabled,
+      purchasesEnabled: service.purchasesEnabled,
+      // Whether this key passes the upload allowlist, so the app can tell a
+      // visitor "early access only" instead of offering a free tier the
+      // server will refuse. null when the list cannot be checked right now.
+      canUpload: await uploadPermission(config, auth.pubkey),
       pubkey: auth.pubkey,
       plan: service.plan,
       quota,
@@ -127,7 +137,7 @@ export function buildPaidStorageRouter(
       if (err instanceof RangeError) {
         return errorResponse(ctx, 400, err.message);
       }
-      if (err instanceof Error && err.message === "Paid storage is disabled") {
+      if (err instanceof PurchasesUnavailableError) {
         return errorResponse(ctx, 403, err.message);
       }
       return errorResponse(ctx, 400, "Invalid storage purchase preview");
@@ -137,6 +147,17 @@ export function buildPaidStorageRouter(
   app.post("/storage/purchases", async (ctx) => {
     const auth = getStorageAuth(ctx);
     if (auth instanceof Response) return auth;
+
+    // Paused or disabled sales refuse before anything else: no relay lookup,
+    // no lock, no rate-limit row and never a mint quote.
+    try {
+      service.assertPurchasesOpen();
+    } catch (err) {
+      if (err instanceof PurchasesUnavailableError) {
+        return errorResponse(ctx, 403, err.message);
+      }
+      throw err;
+    }
 
     // Storage invoices exist to fund creator uploads, so the same early-access
     // membership gate must run before an external quote or durable row exists.
@@ -210,7 +231,7 @@ export function buildPaidStorageRouter(
       if (err instanceof RangeError) {
         return errorResponse(ctx, 400, err.message);
       }
-      if (err instanceof Error && err.message === "Paid storage is disabled") {
+      if (err instanceof PurchasesUnavailableError) {
         return errorResponse(ctx, 403, err.message);
       }
       console.error("Failed to create paid-storage invoice:", err);
@@ -245,6 +266,25 @@ export function buildPaidStorageRouter(
   });
 
   return app;
+}
+
+/**
+ * Whether the upload allowlist lets this key write: true, false, or null when
+ * the list cannot be resolved right now (the upload itself would answer 503).
+ */
+async function uploadPermission(
+  config: Config,
+  pubkey: string,
+): Promise<boolean | null> {
+  try {
+    await assertUploadAllowed(config, pubkey);
+    return true;
+  } catch (err) {
+    if (err instanceof HTTPException) {
+      return err.status === 403 ? false : null;
+    }
+    throw err;
+  }
 }
 
 /** Files sent with the account by default, and per /storage/files page. */

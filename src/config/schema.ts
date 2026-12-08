@@ -477,7 +477,16 @@ const PaidStorageSchema = z.object({
     .boolean()
     .default(false)
     .describe(
-      "Require authenticated uploaders to have an active paid storage grant.",
+      "Enforce storage quotas (the free tier plus any paid grants) on authenticated uploaders.",
+    ),
+  purchasesEnabled: z
+    .boolean()
+    .default(true)
+    .describe(
+      "Sell storage. When false the quota is still enforced, but no Lightning invoice is ever created: " +
+        "new, extension and upgrade purchases (and their previews) are refused with 403, and an upload " +
+        "over quota is refused with 413 instead of a 402 payment challenge. Invoices that already exist " +
+        "are still checked and credited if paid. Requires treasury.enabled false.",
     ),
   freeQuotaBytes: z
     .number()
@@ -605,6 +614,17 @@ const PaidStorageSchema = z.object({
           retryIntervalSeconds: z.number().int().default(60),
         }).parse({})
     ),
+}).superRefine((paid, ctx) => {
+  // Paused sales have nothing to forward. Refusing the combination keeps a
+  // half-configured cutover (treasury on, sales off) from deploying.
+  if (!paid.purchasesEnabled && paid.treasury.enabled) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["treasury", "enabled"],
+      message:
+        "Treasury forwarding must be disabled while storage purchases are paused (purchasesEnabled: false).",
+    });
+  }
 });
 
 const LandingSchema = z.object({

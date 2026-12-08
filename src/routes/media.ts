@@ -48,6 +48,7 @@ import {
   insertMediaDerivative,
   isOwner,
 } from "../db/blobs.ts";
+import { BLOCKED_UPLOAD_MESSAGE, isBlobBlocked } from "../storage/deletion.ts";
 import { assertUploadAllowed } from "../auth/upload-allowlist.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
@@ -513,6 +514,15 @@ export function buildMediaRouter(
       const optimizedExt = mimeToExt(optimizedMime);
 
       return await withBlobMutationLock(optimizedHash, async () => {
+        // A taken-down file stays down, whichever upload path it comes by.
+        if (
+          (await isBlobBlocked(db, optimizedHash)) ||
+          (await isBlobBlocked(db, originalHash))
+        ) {
+          await Deno.remove(optPath).catch(() => {});
+          optimizedTmpPath = null;
+          return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+        }
         // --- 16. Dedup: optimized blob already stored ---
         if (await hasBlob(db, optimizedHash)) {
           await Deno.remove(optPath).catch(() => {});

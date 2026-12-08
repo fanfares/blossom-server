@@ -83,6 +83,11 @@ export interface StorageUpgradePreview {
 }
 
 export interface PaidStoragePlan {
+  /**
+   * False while storage sales are paused: the quota (free tier included) is
+   * still enforced, but no invoice is ever created.
+   */
+  purchasesEnabled: boolean;
   /** Non-expiring free storage every uploader gets; 0 means no free tier. */
   freeQuotaBytes: number;
   /** Fixed package sizes; empty means free-form capacity purchases. */
@@ -134,6 +139,17 @@ const MIN_UPGRADE_REMAINING_SECONDS = 24 * 60 * 60;
 /** Unpaid checkout rows are purged this long after both row and invoice expired. */
 const STORAGE_PURCHASE_RETENTION_SECONDS = 90 * 24 * 60 * 60;
 
+/** Refusal for any new checkout while paid storage is off or sales are paused. */
+export class PurchasesUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PurchasesUnavailableError";
+  }
+}
+
+/** The refusal text when sales are paused; clients and tests match on it. */
+export const PURCHASES_PAUSED_MESSAGE = "Storage purchases are paused";
+
 /** Coordinates Cashu Lightning quotes with durable annual quota grants. */
 export class PaidStorageService {
   private readonly payments: LightningQuoteProvider;
@@ -160,8 +176,28 @@ export class PaidStorageService {
     return this.config.enabled;
   }
 
+  /** True only when quotas are on and sales are open. */
+  get purchasesEnabled(): boolean {
+    return this.config.enabled && this.config.purchasesEnabled;
+  }
+
+  /**
+   * Throws unless a new checkout may start. Every purchase and preview entry
+   * point calls this first, before any quote, rate-limit row or lock, so a
+   * paused server never reaches the mint.
+   */
+  assertPurchasesOpen(): void {
+    if (!this.config.enabled) {
+      throw new PurchasesUnavailableError("Paid storage is disabled");
+    }
+    if (!this.config.purchasesEnabled) {
+      throw new PurchasesUnavailableError(PURCHASES_PAUSED_MESSAGE);
+    }
+  }
+
   get plan(): PaidStoragePlan {
     return {
+      purchasesEnabled: this.purchasesEnabled,
       freeQuotaBytes: this.config.freeQuotaBytes,
       packages: this.packageUnits.map((units) => ({
         units,
@@ -216,7 +252,7 @@ export class PaidStorageService {
     targetUnits: number,
     now = this.now(),
   ): Promise<StorageUpgradePreview> {
-    if (!this.enabled) throw new Error("Paid storage is disabled");
+    this.assertPurchasesOpen();
     if (!this.packageUnits.includes(targetUnits)) {
       throw new RangeError("Choose one of the offered storage packages");
     }
@@ -279,6 +315,7 @@ export class PaidStorageService {
     pubkey: string,
     targetUnits: number,
   ): Promise<StoragePurchaseRecord> {
+    this.assertPurchasesOpen();
     return await withPaymentOperation(
       this.db,
       `checkout:${pubkey}`,
@@ -360,6 +397,7 @@ export class PaidStorageService {
     pubkey: string,
     shortfallBytes: number,
   ): Promise<{ purchase: StoragePurchaseRecord; units: number } | null> {
+    this.assertPurchasesOpen();
     const unit = this.config.quotaBytesPerUnit;
     if (this.packageUnits.length === 0) {
       const units = Math.ceil(shortfallBytes / unit);
@@ -384,6 +422,7 @@ export class PaidStorageService {
     durationYears = 1,
     alignExpiry = false,
   ): Promise<StoragePurchaseRecord> {
+    this.assertPurchasesOpen();
     return await withPaymentOperation(
       this.db,
       `checkout:${pubkey}`,
@@ -405,7 +444,7 @@ export class PaidStorageService {
     alignExpiry: boolean,
     persist: PersistPayment,
   ): Promise<StoragePurchaseRecord> {
-    if (!this.enabled) throw new Error("Paid storage is disabled");
+    this.assertPurchasesOpen();
     const now = this.now();
     if (this.packageUnits.length > 0) {
       if (!this.packageUnits.includes(storageUnits)) {
@@ -520,7 +559,7 @@ export class PaidStorageService {
     alignExpiry: boolean,
     now = this.now(),
   ): Promise<StorageAlignmentPreview> {
-    if (!this.enabled) throw new Error("Paid storage is disabled");
+    this.assertPurchasesOpen();
     this.validateSelection(storageUnits, durationYears);
     const selectedExpiresAt = now + durationYears * this.durationSecondsPerYear;
     const grants = alignExpiry
@@ -595,6 +634,7 @@ export class PaidStorageService {
     pubkey: string,
     durationYears: number,
   ): Promise<StoragePurchaseRecord> {
+    this.assertPurchasesOpen();
     return await withPaymentOperation(
       this.db,
       `checkout:${pubkey}`,
@@ -607,7 +647,7 @@ export class PaidStorageService {
     durationYears: number,
     persist: PersistPayment,
   ): Promise<StoragePurchaseRecord> {
-    if (!this.enabled) throw new Error("Paid storage is disabled");
+    this.assertPurchasesOpen();
     if (
       !Number.isInteger(durationYears) || durationYears < 1 ||
       durationYears > this.config.maxDurationYears

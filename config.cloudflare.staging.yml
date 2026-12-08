@@ -75,12 +75,12 @@ list:
   requireAuth: false
 
 paidStorage:
-  # STAGING: enabled at a 5-sat unit price so the flow, including the current
-  # 2-sat Minibits forwarding reserve, can be exercised cheaply. The
-  # production config (config.cloudflare.yml) keeps this OFF
-  # until migrations, reconciliation, mint health, and legacy-user quota
-  # policy are verified; nothing in this file ever deploys to production.
+  # STAGING mirrors production: free tier on, sales paused (owner ruling
+  # 2026-12-08). To test purchases again set purchasesEnabled: true and the
+  # treasury back on; the 5-sat test price below still applies then. Nothing
+  # in this file ever deploys to production.
   enabled: true
+  purchasesEnabled: false
   # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
   # add to it. Files beyond it need a paid grant.
   freeQuotaBytes: 524288000
@@ -103,9 +103,10 @@ paidStorage:
       - https://mint.21linz.at
       - https://mint.chorus.community
   treasury:
-    # STAGING: claim each settled Minibits quote and forward the available
-    # value, less Lightning routing fees, to the dedicated test wallet.
-    enabled: true
+    # STAGING: off while sales are paused (required by config validation).
+    # When purchases are tested again, turn it on to forward settled test
+    # payments, less Lightning routing fees, to the dedicated test wallet.
+    enabled: false
     lightningAddress: fanfares@rizful.com
     retryIntervalSeconds: 60
 
@@ -117,8 +118,9 @@ landing:
   # STAGING: the title is the fastest way to see which server answered.
   title: "Fanfares Blossom Server (staging)"
 
+# BUD-09 reports on, as in production (NCII duty).
 report:
-  enabled: false
+  enabled: true
 
 dashboard:
   enabled: false

@@ -27,6 +27,8 @@ list:
 
 paidStorage:
   enabled: true
+  # false = free tier only: no invoices, over-quota uploads get 413.
+  purchasesEnabled: true
   freeQuotaBytes: 524288000
   # One package per buyer, extended or upgraded (prorated to its expiry).
   packageUnits: [5, 10, 20, 50, 100]
