@@ -45,11 +45,13 @@ import {
   reserveStorageQuota,
 } from "../db/paid-storage.ts";
 import type { PaidStorageService } from "../paid-storage/service.ts";
+import { PaymentThrottledError } from "../payments/operation-lock.ts";
 import {
   startStorageReservationLease,
   type StorageReservationLease,
 } from "../paid-storage/reservation.ts";
 import { withBlobMutationLock } from "../utils/blob-mutation-lock.ts";
+import { BLOCKED_UPLOAD_MESSAGE, isBlobBlocked } from "../storage/deletion.ts";
 
 /** BUD-02 Blob Descriptor */
 interface BlobDescriptor {
@@ -141,6 +143,11 @@ export function buildUploadRouter(
         415,
         `Server does not accept ${xContentType} blobs`,
       );
+    }
+
+    // A taken-down file stays down: refuse before any quota or invoice work.
+    if (xSha256 && (await isBlobBlocked(db, xSha256.toLowerCase()))) {
+      return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
     }
 
     if (paidStorage.enabled && preflightPubkey) {
@@ -297,6 +304,14 @@ export function buildUploadRouter(
       }
     }
 
+    // A taken-down file stays down (checked again after hashing when the
+    // client did not announce the hash).
+    if (xSha256 && (await isBlobBlocked(db, xSha256))) {
+      await ctx.req.raw.body?.cancel();
+      debug(debugPrefix, `rejected: blocked hash ${xSha256.slice(0, 8)}`);
+      return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+    }
+
     // Derive file extension from MIME type — used for on-disk filename and URL
     const ext = mimeToExt(mimeType);
 
@@ -320,14 +335,27 @@ export function buildUploadRouter(
       }
 
       if (requiredBytes > 0) {
-        const now = Math.floor(Date.now() / 1000);
-        const reserved = await reserveStorageQuota(db, {
-          id: reqId,
-          pubkey: auth.pubkey,
-          sizeBytes: requiredBytes,
-          now,
-          expiresAt: now + config.paidStorage.reservationTtlSeconds,
-        });
+        const pubkey = auth.pubkey;
+        const reserve = () => {
+          const now = Math.floor(Date.now() / 1000);
+          return reserveStorageQuota(db, {
+            id: reqId,
+            pubkey,
+            sizeBytes: requiredBytes,
+            now,
+            expiresAt: now + config.paidStorage.reservationTtlSeconds,
+            freeBytes: config.paidStorage.freeQuotaBytes,
+          });
+        };
+        let reserved = await reserve();
+        if (!reserved) {
+          // BUD-07: a client that paid the X-Lightning invoice retries the
+          // same request. The mint is the authority on payment, so settle any
+          // of this buyer's pending invoices first and try once more, rather
+          // than refusing an upload the buyer has already paid for.
+          await settlePendingPurchases(paidStorage, pubkey);
+          reserved = await reserve();
+        }
         if (!reserved) {
           await ctx.req.raw.body?.cancel();
           const paymentResponse = await getQuotaPaymentResponse(
@@ -336,6 +364,7 @@ export function buildUploadRouter(
             auth.pubkey,
             requiredBytes,
             config,
+            { alreadySettled: true },
           );
           if (paymentResponse) return paymentResponse;
           return errorResponse(
@@ -350,6 +379,7 @@ export function buildUploadRouter(
           pubkey: auth.pubkey,
           sizeBytes: requiredBytes,
           ttlSeconds: config.paidStorage.reservationTtlSeconds,
+          freeBytes: config.paidStorage.freeQuotaBytes,
         });
       }
     }
@@ -357,6 +387,12 @@ export function buildUploadRouter(
     // --- 6. Dedup: if blob already exists, skip the whole write ---
     if (xSha256) {
       const dedupResponse = await withBlobMutationLock(xSha256, async () => {
+        // Checked again under the hash lock: a block may have landed since.
+        if (await isBlobBlocked(db, xSha256)) {
+          await ctx.req.raw.body?.cancel();
+          await releaseReservation();
+          return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+        }
         if (!(await hasBlob(db, xSha256))) return null;
         await ctx.req.raw.body?.cancel();
         const existing = await getBlob(db, xSha256);
@@ -432,6 +468,7 @@ export function buildUploadRouter(
       session.tmpPath,
       contentLength,
       xSha256,
+      config.upload.maxSize,
     );
     if (!jobPromise) {
       // Race condition: another request claimed the last worker between
@@ -500,6 +537,12 @@ export function buildUploadRouter(
       uploaded: now,
     };
     const persistenceError = await withBlobMutationLock(hash, async () => {
+      // Under the hash lock, so a block landing mid-upload still wins.
+      if (await isBlobBlocked(db, hash)) {
+        await storage.abortWrite(session).catch(() => {});
+        await releaseReservation();
+        return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+      }
       // Re-check the authoritative quota after waiting for any same-hash prune.
       if (reservationLease && !(await reservationLease.verify(size))) {
         await storage.abortWrite(session).catch(() => {});
@@ -588,46 +631,136 @@ async function getQuotaPaymentResponse(
   pubkey: string,
   requiredBytes: number,
   config: Config,
+  options: { alreadySettled?: boolean } = {},
 ): Promise<Response | null> {
   if (requiredBytes <= 0) return null;
-  let quota = await paidStorage.getQuota(pubkey);
-  if (quota.availableBytes >= requiredBytes) return null;
+  // Credit invoices the buyer already paid before sizing a new one, so a paid
+  // purchase is never answered with a second invoice for the same bytes.
+  if (!options.alreadySettled) {
+    await settlePendingPurchases(paidStorage, pubkey);
+  }
 
-  const shortfall = requiredBytes - quota.availableBytes;
-  const units = Math.ceil(shortfall / paidStorage.plan.quotaBytesPerUnit);
-  if (units > paidStorage.plan.maxUnitsPerPurchase) {
-    return errorResponse(
-      ctx,
-      507,
-      "Upload exceeds the maximum purchasable storage quota",
-    );
+  // Sales paused: enforce the quota with a plain refusal. Never size, create
+  // or return an invoice (no X-Lightning), so nothing can be paid.
+  if (!paidStorage.purchasesEnabled) {
+    const quota = await paidStorage.getQuota(pubkey);
+    const free = quota.quotaBytes - quota.usedBytes - quota.reservedBytes;
+    if (requiredBytes <= free) return null;
+    const reason = quotaFullReason(quota, free);
+    return ctx.body(reason, 413, {
+      "Content-Type": "text/plain",
+      "X-Reason": reason,
+    });
   }
 
   try {
-    let purchase = await paidStorage.getOrCreatePurchase(pubkey, units);
-    purchase = await paidStorage.refreshPurchase(purchase.id, pubkey) ??
-      purchase;
-    if (purchase.state === "paid") {
-      quota = await paidStorage.getQuota(pubkey);
-      if (quota.availableBytes >= requiredBytes) return null;
-    }
+    // Two passes at most: the first may find (and credit) an invoice that was
+    // already paid or expire one that lapsed. Either way the next challenge
+    // must be a fresh, payable invoice sized from the updated quota, never the
+    // spent or dead one.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const quota = await paidStorage.getQuota(pubkey);
+      // availableBytes is clamped at zero, so it hides how far a user is
+      // already over quota (for example legacy files stored before paid
+      // storage). Charge for the real gap, or a paid invoice would still leave
+      // the upload refused.
+      const shortfall = requiredBytes -
+        (quota.quotaBytes - quota.usedBytes - quota.reservedBytes);
+      if (shortfall <= 0) return null;
 
-    const reason = `Storage payment required: ${units} unit${
-      units === 1 ? "" : "s"
-    }`;
-    const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-    return ctx.body(reason, 402, {
-      "Content-Type": "text/plain",
-      "X-Reason": reason,
-      "X-Lightning": purchase.invoice,
-      "X-Storage-Payment-Id": purchase.id,
-      "X-Storage-Purchase-Url": `${baseUrl}/storage/purchases/${purchase.id}`,
-    });
+      const checkout = await paidStorage.purchaseForShortfall(
+        pubkey,
+        shortfall,
+      );
+      if (!checkout) {
+        return errorResponse(
+          ctx,
+          507,
+          "Upload exceeds the maximum purchasable storage quota",
+        );
+      }
+
+      const purchase =
+        await paidStorage.refreshPurchase(checkout.purchase.id, pubkey) ??
+          checkout.purchase;
+      if (purchase.state !== "pending") continue;
+
+      const reason = purchase.purchaseType === "upgrade"
+        ? `Storage payment required: upgrade to the ${checkout.units} GB package`
+        : paidStorage.plan.packages.length > 0
+        ? `Storage payment required: ${checkout.units} GB package`
+        : `Storage payment required: ${checkout.units} unit${
+          checkout.units === 1 ? "" : "s"
+        }`;
+      const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
+      return ctx.body(reason, 402, {
+        "Content-Type": "text/plain",
+        "X-Reason": reason,
+        "X-Lightning": purchase.invoice,
+        "X-Storage-Payment-Id": purchase.id,
+        "X-Storage-Purchase-Url": `${baseUrl}/storage/purchases/${purchase.id}`,
+      });
+    }
+    const quota = await paidStorage.getQuota(pubkey);
+    if (
+      quota.quotaBytes - quota.usedBytes - quota.reservedBytes >= requiredBytes
+    ) {
+      return null;
+    }
+    return errorResponse(
+      ctx,
+      503,
+      "Storage checkout is settling; retry shortly",
+    );
   } catch (err) {
-    if (err instanceof RangeError) {
+    // 429 is only for refusals that clear by themselves: clients retry it.
+    if (err instanceof PaymentThrottledError) {
       return errorResponse(ctx, 429, err.message);
+    }
+    if (err instanceof RangeError) {
+      return errorResponse(ctx, 409, err.message);
     }
     console.error("Failed to create storage payment challenge:", err);
     return errorResponse(ctx, 502, "Lightning invoice provider unavailable");
   }
+}
+
+/** "500 MB" for whole mebibytes (the size the app calls 500 MB), else bytes. */
+function formatQuotaSize(bytes: number): string {
+  const mib = 1024 * 1024;
+  if (bytes >= mib && bytes % mib === 0) return `${bytes / mib} MB`;
+  return `${bytes} bytes`;
+}
+
+/**
+ * Plain words for an over-quota refusal while storage sales are paused.
+ * "Full" when nothing is left; otherwise the file is simply too big for what
+ * remains.
+ */
+export function quotaFullReason(
+  quota: { freeBytes: number; paidBytes: number },
+  remainingBytes: number,
+): string {
+  const where = quota.paidBytes > 0
+    ? "Your storage on this server"
+    : `Your free ${formatQuotaSize(quota.freeBytes)} on this server`;
+  return remainingBytes <= 0
+    ? `${where} is full`
+    : `This file does not fit in what is left of ${
+      where.charAt(0).toLowerCase() + where.slice(1)
+    }`;
+}
+
+/**
+ * Settles this buyer's open invoices against the mint (bounded batch). The mint
+ * is the payment authority, so a client that paid the X-Lightning invoice and
+ * retried (BUD-07) is credited here even if it never polled the purchase.
+ */
+async function settlePendingPurchases(
+  paidStorage: PaidStorageService,
+  pubkey: string,
+): Promise<void> {
+  await paidStorage.processPendingPurchases(10, pubkey).catch((err) =>
+    console.error("[paid-storage] Upload-time settlement failed:", err)
+  );
 }

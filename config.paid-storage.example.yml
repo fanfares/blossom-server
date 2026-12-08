@@ -20,6 +20,12 @@ upload:
   enabled: true
   requireAuth: true
 
+# Storage quotas need an allowlist, even locally (the server refuses to start
+# otherwise). Put your own test key(s) here before running.
+uploadAllowlist:
+  enabled: true
+  extraPubkeys: []
+
 list:
   enabled: true
   requireAuth: true
@@ -27,6 +33,13 @@ list:
 
 paidStorage:
   enabled: true
+  # false = free tier only: no invoices, over-quota uploads get 413.
+  purchasesEnabled: true
+  freeQuotaBytes: 524288000
+  # One package per buyer, extended or upgraded (prorated to its expiry).
+  packageUnits: [5, 10, 20, 50, 100]
+  # 100 GB for 5 years is the largest checkout.
+  maxUnitsPerPurchase: 500
   quotaBytesPerUnit: 1073741824
   durationDays: 365
   priceUsdCents: 100
@@ -34,6 +47,16 @@ paidStorage:
   maxDurationYears: 5
   cashu:
     mintUrl: https://mint.minibits.cash/Bitcoin
+    # Best first; new invoices fall back down the list when a mint fails or is
+    # rate limiting us. mint.cashu.chat is retired. Never drop a mint that may
+    # hold unsettled purchases: they are checked, claimed and forwarded at
+    # their own mint.
+    mintUrls:
+      - https://mint.minibits.cash/Bitcoin
+      - https://cashu.cz
+      - https://mint.westernbtc.com
+      - https://mint.21linz.at
+      - https://mint.chorus.community
   treasury:
     enabled: true
     lightningAddress: operator@example.com

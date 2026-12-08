@@ -59,6 +59,13 @@ export async function insertBlob(
         sql: `INSERT OR REPLACE INTO accessed (blob, timestamp) VALUES (?, ?)`,
         args: [blob.sha256, blob.uploaded],
       },
+      {
+        // A takedown block keeps its tombstone, so the prune loop still
+        // removes the bytes even if an upload raced the block.
+        sql: "DELETE FROM blob_deletions WHERE sha256 = ? " +
+          "AND NOT EXISTS (SELECT 1 FROM blob_blocks WHERE sha256 = ?)",
+        args: [blob.sha256, blob.sha256],
+      },
     ],
     "write",
   );
@@ -239,6 +246,7 @@ export async function getBlobsForPrune(
   db: Client,
   typePattern: string,
   pubkeys?: string[],
+  sha256?: string,
 ): Promise<BlobPruneRecord[]> {
   let sql: string;
   let args: (string | number)[];
@@ -262,6 +270,11 @@ export async function getBlobsForPrune(
       WHERE b.type LIKE ?
     `;
     args = [typePattern];
+  }
+
+  if (sha256) {
+    sql += " AND b.sha256 = ?";
+    args.push(sha256);
   }
 
   const rs = await db.execute({ sql, args });
@@ -525,13 +538,14 @@ export async function listBlobsByPubkeyAdmin(
   }));
 }
 
-/** Count blobs owned by a specific pubkey. Used by the admin user detail page. */
+/** Count blobs owned by a specific pubkey. Used by the admin user page and GET /storage/account. */
 export async function countBlobsByPubkey(
   db: Client,
   pubkey: string,
 ): Promise<number> {
   const rs = await db.execute({
-    sql: "SELECT COUNT(*) FROM owners WHERE pubkey = ?",
+    sql:
+      "SELECT COUNT(*) FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ?",
     args: [pubkey],
   });
   return (rs.rows[0]?.[0] as number) ?? 0;

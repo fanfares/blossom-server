@@ -401,6 +401,63 @@ Deno.test("aligned storage extends a shorter new selection to the latest active 
   }
 });
 
+Deno.test("an upgrade is refused in the package's last day, and allowed again after extending", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "blossom_upgrade_end_" });
+  const db = await initDb({ path: join(tmpDir, "test.db") });
+  const originalDateNow = Date.now;
+  let now = 1_900_000_000;
+  Date.now = () => now * 1000;
+  try {
+    const config = ConfigSchema.parse({
+      mirror: { enabled: false },
+      paidStorage: {
+        enabled: true,
+        quotaBytesPerUnit: 1000,
+        durationDays: 365,
+        priceSats: 10,
+        packageUnits: [5, 10],
+      },
+    });
+    const payments = new FakePayments();
+    const service = new PaidStorageService(db, config.paidStorage, payments);
+    const pubkey = "7".repeat(64);
+    const bought = await service.getOrCreatePurchase(pubkey, 5, 1);
+    payments.state = "paid";
+    await service.refreshPurchase(bought.id, pubkey);
+    const expiresAt = now + 365 * 24 * 60 * 60;
+
+    // A day and a second left: still an upgrade.
+    now = expiresAt - 24 * 60 * 60 - 1;
+    assertEquals((await service.previewUpgrade(pubkey, 10)).targetUnits, 10);
+
+    // Inside the last day the upgrade would end almost at once; nothing is quoted.
+    now = expiresAt - 60 * 60;
+    payments.state = "pending";
+    const quotesBefore = payments.createCalls;
+    await assertRejects(
+      () => service.createUpgradePurchase(pubkey, 10),
+      RangeError,
+      "extend it first",
+    );
+    await assertRejects(
+      () => service.purchaseForShortfall(pubkey, 1),
+      RangeError,
+      "extend it first",
+    );
+    assertEquals(payments.createCalls, quotesBefore);
+
+    // Extending moves the end date out, and the upgrade is offered again.
+    const extension = await service.createExtensionPurchase(pubkey, 1);
+    payments.state = "paid";
+    await service.refreshPurchase(extension.id, pubkey);
+    assertEquals((await service.previewUpgrade(pubkey, 10)).targetUnits, 10);
+  } finally {
+    Date.now = originalDateNow;
+    db.close();
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
 Deno.test("paid storage hides expired invoices without abandoning uncertain settlement", async () => {
   const tmpDir = await Deno.makeTempDir({ prefix: "blossom_expired_storage_" });
   const db = await initDb({ path: join(tmpDir, "test.db") });
@@ -649,7 +706,11 @@ Deno.test("treasury discards a terminally failed melt and pays out with a fresh 
 
     // Wait for the fire-and-forget immediate attempt to fail and release.
     let transfer = await readTransfer();
-    for (let i = 0; i < 40 && transfer.state !== "pending"; i += 1) {
+    for (
+      let i = 0;
+      i < 100 && (treasury.prepareCalls === 0 || transfer.state !== "pending");
+      i += 1
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 5));
       transfer = await readTransfer();
     }

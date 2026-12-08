@@ -148,6 +148,13 @@ const UploadAllowlistSchema = z.object({
     .describe(
       "Always-allowed hex pubkeys, independent of the contact list. Keep at least one operator key here so a relay or list problem cannot lock everyone out.",
     ),
+  openUploads: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Explicit opt-in to run with the allowlist off, so any signed key may write. " +
+        "Startup refuses writes with the allowlist off unless this is true (local development only).",
+    ),
   refreshSeconds: z
     .number()
     .int()
@@ -477,7 +484,24 @@ const PaidStorageSchema = z.object({
     .boolean()
     .default(false)
     .describe(
-      "Require authenticated uploaders to have an active paid storage grant.",
+      "Enforce storage quotas (the free tier plus any paid grants) on authenticated uploaders.",
+    ),
+  purchasesEnabled: z
+    .boolean()
+    .default(true)
+    .describe(
+      "Sell storage. When false the quota is still enforced, but no Lightning invoice is ever created: " +
+        "new, extension and upgrade purchases (and their previews) are refused with 403, and an upload " +
+        "over quota is refused with 413 instead of a 402 payment challenge. Invoices that already exist " +
+        "are still checked and credited if paid. Requires treasury.enabled false.",
+    ),
+  freeQuotaBytes: z
+    .number()
+    .int()
+    .min(0)
+    .default(0)
+    .describe(
+      "Free storage every uploader gets without paying. It never expires and is added to any paid grants. Default: 0 (no free tier).",
     ),
   quotaBytesPerUnit: z
     .number()
@@ -505,6 +529,12 @@ const PaidStorageSchema = z.object({
     .describe(
       "Lightning invoice amount for one unit. The temporary launch price is 20 sats per GiB/year.",
     ),
+  packageUnits: z
+    .array(z.number().int().positive())
+    .default([])
+    .describe(
+      "Fixed package sizes, in units (GiB), offered instead of free-form capacity, e.g. [5, 10, 20, 50, 100]. A buyer holds one package: they can extend it or upgrade to a bigger one (prorated to the current expiry). Empty keeps free-form capacity purchases.",
+    ),
   maxUnitsPerPurchase: z
     .number()
     .int()
@@ -529,6 +559,11 @@ const PaidStorageSchema = z.object({
     ),
   cashu: z
     .object({
+      legacyMintUrl: z.string().url().default(
+        "https://mint.minibits.cash/Bitcoin",
+      ).describe(
+        "Original provider for purchases created before provider identity was persisted. Set explicitly when upgrading a custom mint.",
+      ),
       mintUrl: z
         .string()
         .url()
@@ -536,14 +571,24 @@ const PaidStorageSchema = z.object({
         .describe(
           "Cashu mint used to create and verify Lightning mint quotes for storage purchases.",
         ),
+      mintUrls: z
+        .array(z.string().url())
+        .optional()
+        .describe(
+          "Ordered Cashu mints for storage invoices, best first. New quotes go to the first healthy mint and fall back down the list; each purchase is checked, claimed and forwarded at the mint that issued it. Defaults to [mintUrl]. Keep every mint that may still hold unsettled purchases in the list.",
+        ),
     })
     .optional()
     .transform((v) =>
       v ??
         z.object({
+          legacyMintUrl: z.string().url().default(
+            "https://mint.minibits.cash/Bitcoin",
+          ),
           mintUrl: z.string().url().default(
             "https://mint.minibits.cash/Bitcoin",
           ),
+          mintUrls: z.array(z.string().url()).optional(),
         }).parse({})
     ),
   treasury: z
@@ -576,6 +621,17 @@ const PaidStorageSchema = z.object({
           retryIntervalSeconds: z.number().int().default(60),
         }).parse({})
     ),
+}).superRefine((paid, ctx) => {
+  // Paused sales have nothing to forward. Refusing the combination keeps a
+  // half-configured cutover (treasury on, sales off) from deploying.
+  if (!paid.purchasesEnabled && paid.treasury.enabled) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["treasury", "enabled"],
+      message:
+        "Treasury forwarding must be disabled while storage purchases are paused (purchasesEnabled: false).",
+    });
+  }
 });
 
 const LandingSchema = z.object({

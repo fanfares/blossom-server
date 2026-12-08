@@ -71,6 +71,18 @@ media:
     audioCodec: aac
     videoCodec: libx264
 
+# Paid storage needs the allowlist, locally too (owner ruling 2026-12-08). The
+# Fanfares curator list admits the same creators as staging; add your own
+# test key to extraPubkeys if it is not followed.
+uploadAllowlist:
+  enabled: true
+  listPubkey: d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
+  relays:
+    - wss://fanfares.nostr1.com
+    - wss://relay.primal.net
+  extraPubkeys:
+    - d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
+
 prune:
   initialDelayMs: 60000
   intervalMs: 30000

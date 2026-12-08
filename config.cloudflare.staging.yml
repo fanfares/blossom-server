@@ -59,6 +59,9 @@ uploadAllowlist:
   # list or relay outage can never lock the operator out.
   extraPubkeys:
     - d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
+    # Staging test key (secret kept by the operator, never in this repo), used
+    # to check uploads after each staging deploy.
+    - 4243c47713f692cac2f1d7e74fffe0511cb292d88f3a8672c81e42fcd8c7c5bc
   refreshSeconds: 300
   staleSeconds: 86400
   timeoutMs: 5000
@@ -78,20 +81,38 @@ list:
   requireAuth: false
 
 paidStorage:
-  # STAGING: enabled at a 5-sat unit price so the flow, including the current
-  # 2-sat Minibits forwarding reserve, can be exercised cheaply. The
-  # production config (config.cloudflare.yml) keeps this OFF
-  # until migrations, reconciliation, mint health, and legacy-user quota
-  # policy are verified; nothing in this file ever deploys to production.
+  # STAGING mirrors production: free tier on, sales paused (owner ruling
+  # 2026-12-08). To test purchases again set purchasesEnabled: true and the
+  # treasury back on; the 5-sat test price below still applies then. Nothing
+  # in this file ever deploys to production.
   enabled: true
+  purchasesEnabled: false
+  # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
+  # add to it. Files beyond it need a paid grant.
+  freeQuotaBytes: 524288000
+  # One package per buyer, extended or upgraded (prorated to its expiry).
+  packageUnits: [5, 10, 20, 50, 100]
+  # 100 GB for 5 years is the largest checkout.
+  maxUnitsPerPurchase: 500
   priceSats: 5
   maxDurationYears: 5
   cashu:
     mintUrl: https://mint.minibits.cash/Bitcoin
+    # Best first; new invoices fall back down the list when a mint fails or is
+    # rate limiting us. mint.cashu.chat is retired. Never drop a mint that may
+    # hold unsettled purchases: they are checked, claimed and forwarded at
+    # their own mint.
+    mintUrls:
+      - https://mint.minibits.cash/Bitcoin
+      - https://cashu.cz
+      - https://mint.westernbtc.com
+      - https://mint.21linz.at
+      - https://mint.chorus.community
   treasury:
-    # STAGING: claim each settled Minibits quote and forward the available
-    # value, less Lightning routing fees, to the dedicated test wallet.
-    enabled: true
+    # STAGING: off while sales are paused (required by config validation).
+    # When purchases are tested again, turn it on to forward settled test
+    # payments, less Lightning routing fees, to the dedicated test wallet.
+    enabled: false
     lightningAddress: fanfares@rizful.com
     retryIntervalSeconds: 60
 
@@ -103,8 +124,9 @@ landing:
   # STAGING: the title is the fastest way to see which server answered.
   title: "Fanfares Blossom Server (staging)"
 
+# BUD-09 reports on, as in production (NCII duty).
 report:
-  enabled: false
+  enabled: true
 
 dashboard:
   enabled: false

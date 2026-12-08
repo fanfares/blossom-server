@@ -19,12 +19,30 @@
 
 import { HTTPException } from "@hono/hono/http-exception";
 import { RelayPool } from "applesauce-relay";
-import { lastValueFrom, timeout as rxTimeout, toArray } from "rxjs";
+import { lastValueFrom, take, timeout as rxTimeout, toArray } from "rxjs";
+import { verifyEvent } from "nostr-tools/pure";
 import type { Config, UploadAllowlistConfig } from "../config/schema.ts";
 import { debug } from "../middleware/debug.ts";
 
 /** Resolves the current set of allowed pubkeys, or throws. */
 export type AllowlistFetcher = () => Promise<Set<string>>;
+
+/**
+ * Durable copy of the last good list. The container sleeps after ten idle
+ * minutes, so an in-memory copy alone would let a wiped curator list lock
+ * every creator out on the next cold start.
+ */
+export interface AllowlistSnapshotStore {
+  load(): Promise<
+    | { pubkeys: Set<string>; fetchedAtMs: number; suspectSinceMs?: number }
+    | null
+  >;
+  save(
+    pubkeys: Set<string>,
+    fetchedAtMs: number,
+    suspectSinceMs?: number,
+  ): Promise<void>;
+}
 
 export interface UploadAllowlist {
   /**
@@ -37,22 +55,56 @@ export interface UploadAllowlist {
 
 interface CachedList {
   pubkeys: Set<string>;
+  /** When this list was last accepted as good. */
   fetchedAtMs: number;
+  /** When the relays were last asked, accepted or not (paces refreshes). */
+  checkedAtMs: number;
+  /**
+   * When a suspect (empty or collapsed) list was first seen while holding
+   * this one. The hold lasts staleSeconds from here, so a container that
+   * slept for days still holds a wiped list for a full day.
+   */
+  suspectSinceMs?: number;
+}
+
+/**
+ * A fresh list this much smaller than the last good one (or empty) is held
+ * back as suspect. Wiped contact lists are a common nostr client failure, and
+ * accepting one would lock every creator out at once.
+ */
+const SUSPECT_SHRINK_RATIO = 0.5;
+/** Lists smaller than this may shrink freely; only empty ones are suspect. */
+const SUSPECT_MIN_PREVIOUS = 10;
+
+/**
+ * True when `next` looks like an accidental wipe of `previous`: empty, or
+ * less than half its size once the list is big enough for that to mean
+ * something.
+ */
+export function isSuspectShrink(
+  previous: Set<string>,
+  next: Set<string>,
+): boolean {
+  if (previous.size === 0) return false;
+  if (next.size === 0) return true;
+  return previous.size >= SUSPECT_MIN_PREVIOUS &&
+    next.size < previous.size * SUSPECT_SHRINK_RATIO;
 }
 
 /**
  * Reads a kind:3 contact list from relays and returns the pubkeys it follows.
  *
  * Only `p` tags are counted, per NIP-02. The newest event wins when relays
- * disagree. An empty result is treated as a failure rather than an empty
- * allowlist, because a successful fetch of a genuinely empty list and a
- * partial/garbled response are indistinguishable here, and the empty reading
- * would lock out every user.
+ * disagree. A valid signed empty list revokes membership; an absent or invalid
+ * response fails closed instead of becoming authorization data.
  *
  * @param config Allowlist configuration supplying curator pubkey, relays and timeout.
  * @param pool Relay pool used to issue the request.
  * @returns The set of followed pubkeys.
  */
+/** Newest accepted contact-list created_at per curator, for rollback checks. */
+const newestSeenAt = new Map<string, number>();
+
 export async function fetchContactListPubkeys(
   config: UploadAllowlistConfig,
   pool: RelayPool,
@@ -70,27 +122,48 @@ export async function fetchContactListPubkeys(
         kinds: [3],
         authors: [config.listPubkey],
       })
-      .pipe(rxTimeout(config.timeoutMs), toArray()),
+      .pipe(rxTimeout(config.timeoutMs), take(1001), toArray()),
   );
+
+  if (events.length > 1000) {
+    throw new Error("contact-list response exceeded the event limit");
+  }
+  const now = Math.floor(Date.now() / 1000);
 
   let newest: { created_at: number; tags: string[][] } | undefined;
   for (const event of events) {
+    try {
+      if (
+        event.kind !== 3 || event.pubkey !== config.listPubkey.toLowerCase() ||
+        !Number.isSafeInteger(event.created_at) || event.created_at < 0 ||
+        event.created_at > now + 60 ||
+        !verifyEvent(event)
+      ) continue;
+    } catch {
+      continue;
+    }
     if (!newest || event.created_at > newest.created_at) newest = event;
   }
 
   if (!newest) {
     throw new Error("no kind:3 contact list found for the configured pubkey");
   }
+  // A relay serving an older signed list must not re-admit a key the curator
+  // has since unfollowed: never go back past the newest list already seen.
+  const listKey = config.listPubkey.toLowerCase();
+  const seen = newestSeenAt.get(listKey) ?? 0;
+  if (newest.created_at < seen) {
+    throw new Error(
+      "relays returned an older contact list than one already seen",
+    );
+  }
+  newestSeenAt.set(listKey, newest.created_at);
 
   const pubkeys = new Set<string>();
   for (const tag of newest.tags) {
-    if (tag[0] === "p" && typeof tag[1] === "string" && tag[1].length > 0) {
+    if (tag[0] === "p" && /^[0-9a-f]{64}$/i.test(tag[1] ?? "")) {
       pubkeys.add(tag[1].toLowerCase());
     }
-  }
-
-  if (pubkeys.size === 0) {
-    throw new Error("contact list contained no p tags");
   }
 
   return pubkeys;
@@ -111,10 +184,27 @@ export function createUploadAllowlist(
   config: UploadAllowlistConfig,
   fetcher: AllowlistFetcher,
   now: () => number = Date.now,
+  store?: AllowlistSnapshotStore,
 ): UploadAllowlist {
   const extra = new Set(config.extraPubkeys.map((key) => key.toLowerCase()));
   let cached: CachedList | undefined;
   let inFlight: Promise<Set<string>> | undefined;
+  let snapshotLoaded = false;
+
+  /** On a cold start, seeds the cache from the durable last good list. */
+  async function loadSnapshot(): Promise<void> {
+    if (snapshotLoaded || cached || !store) return;
+    snapshotLoaded = true;
+    try {
+      const snapshot = await store.load();
+      if (snapshot && !cached) {
+        // checkedAtMs 0: still refresh now, but compare against this list.
+        cached = { ...snapshot, checkedAtMs: 0 };
+      }
+    } catch (error) {
+      console.warn("[allowlist] Could not read the saved list", error);
+    }
+  }
 
   /**
    * Returns the allowed set, refreshing it when the cache has aged out.
@@ -126,16 +216,42 @@ export function createUploadAllowlist(
    * @returns The current allowed pubkey set.
    */
   async function resolveList(): Promise<Set<string>> {
+    await loadSnapshot();
     const nowMs = now();
-    if (cached && nowMs - cached.fetchedAtMs < config.refreshSeconds * 1000) {
+    if (cached && nowMs - cached.checkedAtMs < config.refreshSeconds * 1000) {
       return cached.pubkeys;
     }
 
     if (!inFlight) {
       inFlight = fetcher()
         .then((pubkeys) => {
-          cached = { pubkeys, fetchedAtMs: now() };
+          const at = now();
+          const previous = cached;
+          // Keep the last good list for staleSeconds from when the empty or
+          // collapsed list was first seen; after that the curator's list
+          // wins, so a deliberate cut still takes effect within a day.
+          if (previous && isSuspectShrink(previous.pubkeys, pubkeys)) {
+            const since = previous.suspectSinceMs ?? at;
+            if (at - since < config.staleSeconds * 1000) {
+              console.error(
+                `[allowlist] ALERT: the curator contact list shrank from ${previous.pubkeys.size} to ${pubkeys.size} pubkeys. ` +
+                  "Keeping the last good list for staleSeconds. Check the curator account's follow list.",
+              );
+              cached = { ...previous, checkedAtMs: at, suspectSinceMs: since };
+              if (previous.suspectSinceMs === undefined) {
+                store?.save(previous.pubkeys, previous.fetchedAtMs, since)
+                  .catch((error) =>
+                    console.warn("[allowlist] Could not save the list", error)
+                  );
+              }
+              return previous.pubkeys;
+            }
+          }
+          cached = { pubkeys, fetchedAtMs: at, checkedAtMs: at };
           debug("[allowlist]", `refreshed: ${pubkeys.size} pubkeys`);
+          store?.save(pubkeys, at).catch((error) =>
+            console.warn("[allowlist] Could not save the list", error)
+          );
           return pubkeys;
         })
         .finally(() => {
@@ -197,6 +313,20 @@ export function createUploadAllowlist(
 
 let singleton: UploadAllowlist | undefined;
 let singletonPool: RelayPool | undefined;
+let snapshotStore: AllowlistSnapshotStore | undefined;
+
+/**
+ * Gives the shared enforcer a durable store for the last good list. Called
+ * once by main.ts after the database is ready.
+ *
+ * @param store Where the last good list is kept, or undefined for memory only.
+ */
+export function setUploadAllowlistSnapshotStore(
+  store: AllowlistSnapshotStore | undefined,
+): void {
+  snapshotStore = store;
+  singleton = undefined;
+}
 
 /**
  * Enforces the allowlist for a write request, lazily building the shared
@@ -221,8 +351,27 @@ export async function assertUploadAllowed(
     singleton = createUploadAllowlist(
       allowlistConfig,
       () => fetchContactListPubkeys(allowlistConfig, singletonPool!),
+      Date.now,
+      snapshotStore,
     );
   }
 
   await singleton.assertAllowed(pubkey);
+}
+
+/**
+ * Replaces the shared enforcer's list source. For tests only: e2e suites use
+ * it to exercise a real 403 refusal without relays. Pass nothing to go back
+ * to relay fetching on the next write.
+ *
+ * @param config Full server config whose allowlist settings apply.
+ * @param fetcher Resolves the allowed set in place of the relays.
+ */
+export function setUploadAllowlistFetcherForTests(
+  config: Config,
+  fetcher?: AllowlistFetcher,
+): void {
+  singleton = fetcher
+    ? createUploadAllowlist(config.uploadAllowlist, fetcher)
+    : undefined;
 }

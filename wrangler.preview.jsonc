@@ -1,0 +1,75 @@
+{
+  // Standalone config for BRANCH PREVIEWS (fanfares-blossom-server-preview):
+  // a separate Worker, container and D1 database, isolated from production and
+  // from staging. The image (Dockerfile.cloudflare.preview) keeps SQLite and
+  // blobs on the container disk, so it needs no Turso or R2 credentials and
+  // resets whenever it is redeployed. Paid storage runs like staging (real
+  // test payments forwarded to the staging test wallet).
+  //
+  // Deploy the checked-out branch (needs Docker for the linux/amd64 image):
+  //   npx wrangler deploy --config wrangler.preview.jsonc
+  //
+  // Verify:
+  //   GET https://preview.blossom.fanfares.live/  -> 200, title ends "(branch preview)"
+  //   GET https://preview.blossom.fanfares.live/storage/account -> 401
+  //
+  // Frontend preview: build fanfares-next with
+  //   NEXT_PUBLIC_PAID_BLOSSOM_SERVER=https://preview.blossom.fanfares.live
+  //   NEXT_PUBLIC_PAID_STORAGE_ENABLED=true
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Guardrail: a login for any other Cloudflare account fails instead of
+  // creating resources there.
+  "account_id": "4e84c1691dd1a8230152bfc2551cec85",
+  "name": "fanfares-blossom-server-preview",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-05-24",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "preview.blossom.fanfares.live",
+      "custom_domain": true
+    }
+  ],
+  "containers": [
+    {
+      "class_name": "BlossomAppContainer",
+      "image": "./Dockerfile.cloudflare.preview",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BLOSSOM_APP",
+        "class_name": "BlossomAppContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BlossomAppContainer"
+      ]
+    }
+  ],
+  "vars": {
+    "CF_ACCOUNT_ID": "4e84c1691dd1a8230152bfc2551cec85",
+    "R2_BUCKET": "",
+    "R2_ACCESS_KEY_ID": "",
+    "R2_SECRET_ACCESS_KEY": "",
+    "BLOSSOM_PUBLIC_DOMAIN": "preview.blossom.fanfares.live",
+    // Data lives on the container disk: keep it awake between test sessions.
+    "CONTAINER_SLEEP_AFTER": "24h"
+  },
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "blossom_metadata",
+      "database_name": "blossom-metadata-preview",
+      "database_id": "56950dc1-c993-4c12-a07d-954f3eea484e"
+    }
+  ]
+}

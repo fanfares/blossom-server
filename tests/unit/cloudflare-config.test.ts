@@ -5,7 +5,7 @@
  *   - Production BUD-11 server scoping uses the canonical Fanfares hostname
  *   - Production writes are restricted to the early-access pubkey allowlist
  *   - Production quota and purchase records use the durable Turso database
- *   - Staging uses its isolated hostname and forwards low-cost storage payments to its test wallet
+ *   - Staging uses its isolated hostname, the low test price, and (sales paused) no forwarding
  *   - Production and staging pin retention so the prune loop never deletes stored blobs
  *   - Missing deployment secrets fail configuration loading before startup
  *   - Production and staging keep GET /list/:pubkey off (the upstream default)
@@ -79,7 +79,10 @@ Deno.test("Cloudflare deployment config keeps destructive and storage routes aut
     config.database.authToken,
     CLOUDFLARE_TEST_ENV.TURSO_AUTH_TOKEN,
   );
-  assertEquals(config.paidStorage.enabled, false);
+  // Free tier enforced, sales paused (2026-12-08); pinned in detail in
+  // storage-free-tier-config.test.ts.
+  assertEquals(config.paidStorage.enabled, true);
+  assertEquals(config.paidStorage.purchasesEnabled, false);
   assertEquals(config.paidStorage.treasury.enabled, false);
 });
 
@@ -96,13 +99,14 @@ Deno.test("Cloudflare deployment config restricts writes to the pubkey allowlist
   assertEquals(config.uploadAllowlist.extraPubkeys.length > 0, true);
 });
 
-Deno.test("Staging Cloudflare config forwards paid storage to its dedicated test wallet", async () => {
+Deno.test("Staging Cloudflare config keeps its test price and test wallet, with sales paused", async () => {
   const config = await loadTestStagingConfig();
 
   assertEquals(config.publicDomain, STAGING_PUBLIC_DOMAIN);
   assertEquals(config.paidStorage.enabled, true);
+  assertEquals(config.paidStorage.purchasesEnabled, false);
   assertEquals(config.paidStorage.priceSats, 5);
-  assertEquals(config.paidStorage.treasury.enabled, true);
+  assertEquals(config.paidStorage.treasury.enabled, false);
   assertEquals(
     config.paidStorage.treasury.lightningAddress,
     "fanfares@rizful.com",

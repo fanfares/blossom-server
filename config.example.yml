@@ -166,6 +166,23 @@ upload:
   requirePubkeyInRule: false
 
 # ---------------------------------------------------------------------------
+# Upload allowlist
+# ---------------------------------------------------------------------------
+
+uploadAllowlist:
+  # Restrict uploads, mirror and media to keys followed by listPubkey's kind:3
+  # contact list (plus extraPubkeys). Reads are never restricted.
+  enabled: false
+  # listPubkey: <hex pubkey of the curator account>
+  # relays: [wss://relay.example.com]
+  # extraPubkeys: [<operator hex pubkey>]
+  #
+  # With the allowlist off, the server refuses to start unless this is true
+  # (or upload.requirePubkeyInRule is on): any signed key could store files.
+  # Fine on a laptop; never on a public server.
+  openUploads: true
+
+# ---------------------------------------------------------------------------
 # Mirror  (BUD-04)
 # ---------------------------------------------------------------------------
 
@@ -220,9 +237,15 @@ list:
 # ---------------------------------------------------------------------------
 
 paidStorage:
-  # When enabled, authenticated uploaders need active storage grants and every
-  # accepted upload is checked against their remaining quota.
+  # When enabled, every accepted upload is checked against the uploader's
+  # quota (the free tier plus active paid grants). The server refuses to start
+  # with this on and uploadAllowlist off.
   enabled: false
+
+  # Sell storage. false keeps the quota but never creates an invoice: purchases
+  # answer 403 "Storage purchases are paused" and an upload over quota answers
+  # 413 with no X-Lightning. Requires treasury.enabled: false.
+  purchasesEnabled: true
 
   # $1 display price for 1 GiB lasting 365 days. The temporary Lightning launch
   # price is 20 sats per unit and can be changed independently later.
@@ -234,11 +257,28 @@ paidStorage:
   maxDurationYears: 5
   reservationTtlSeconds: 900
 
+  # Free storage every uploader gets, in bytes. It never expires and adds to
+  # paid grants. 0 means no free tier.
+  freeQuotaBytes: 0
+  # Fixed package sizes in units, e.g. [5, 10, 20, 50, 100]. A buyer holds one
+  # package and extends or upgrades it. Empty sells any number of units.
+  # Raise maxUnitsPerPurchase to cover the largest size times the longest term.
+  packageUnits: []
+
   # Cashu acts as the Lightning invoice intermediary. Paid mint quotes are
   # recorded durably in the configured libSQL/Turso database. Configure a
   # persistent remote database for Cloudflare Containers.
   cashu:
     mintUrl: https://mint.minibits.cash/Bitcoin
+    # Original mint for purchases created before provider identity was stored.
+    # Set this to the existing mint when upgrading a custom-mint deployment.
+    legacyMintUrl: https://mint.minibits.cash/Bitcoin
+    # Optional ordered mints, best first; new invoices fall back down the list.
+    # It replaces mintUrl. Keep every mint that may still hold unsettled
+    # purchases: they are checked, claimed and forwarded at their own mint.
+    # mintUrls:
+    #   - https://mint.minibits.cash/Bitcoin
+    #   - https://cashu.cz
 
   # Once Cashu verifies the customer's invoice, mint the settled value and
   # forward it (less Lightning routing fees) to the operator wallet.
