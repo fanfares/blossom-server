@@ -123,6 +123,13 @@ const TREASURY_ATTEMPT_ALERT_THRESHOLD = 24;
  */
 const MAX_OPEN_STORAGE_PURCHASES = 10;
 
+/**
+ * An upgrade runs only to the current package expiry. With less than this
+ * left, the buyer would pay for space that ends before (or soon after) the
+ * invoice settles, so they are asked to extend first, then upgrade.
+ */
+const MIN_UPGRADE_REMAINING_SECONDS = 24 * 60 * 60;
+
 /** Unpaid checkout rows are purged this long after both row and invoice expired. */
 const STORAGE_PURCHASE_RETENTION_SECONDS = 90 * 24 * 60 * 60;
 
@@ -223,6 +230,11 @@ export class PaidStorageService {
     }
     const targetExpiresAt = Math.max(...grants.map((g) => g.expiresAt));
     const remainingSeconds = targetExpiresAt - now;
+    if (remainingSeconds < MIN_UPGRADE_REMAINING_SECONDS) {
+      throw new RangeError(
+        "Your package ends within a day; extend it first, then upgrade",
+      );
+    }
     const addedBytes = targetBytes - currentBytes;
     const grantChanges = grants
       .filter((g) => g.expiresAt < targetExpiresAt)
