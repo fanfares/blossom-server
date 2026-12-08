@@ -112,6 +112,9 @@ Deno.test({
       assertEquals(res.status, 200, path);
       const html = await res.text();
       assert(html.includes("<h1"), `${path} did not render the page`);
+      if (path === "/?tab=upload") {
+        assert(html.includes('id="upload-root"'), "upload form missing");
+      }
       assert(!html.includes(hash), `${path} shows the blob hash`);
       assert(!html.includes(pk), `${path} shows the uploader pubkey`);
       assert(!HEX_64_ANYWHERE.test(html), `${path} shows a 64-hex string`);

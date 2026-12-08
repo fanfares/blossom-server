@@ -276,14 +276,15 @@ If your R2 bucket already contains blobs but metadata was lost, use the Worker
 one-time import endpoint to copy key-derived metadata into D1:
 
 ```sh
-curl -X POST "https://<your-domain>/__meta/reindex?owner=recovered-r2&limit=100000"
+curl -X POST -H "Authorization: Bearer <token>" \
+  "https://<your-domain>/__meta/reindex?owner=recovered-r2&max=1000"
 ```
 
 Optional query parameters:
 
 - `owner` (default `recovered-r2`)
-- `limit` max objects per run (default `100000`, page size is internal)
-- `dryRun=true` to scan without writing
+- `max` R2 objects per call (default and maximum `1000`)
+- `cursor` the `nextCursor` from the previous call; repeat until `done` is true
 
 It needs the same admin token as the other `/__meta` admin routes (above). Set
 it as a secret, never as a `vars` entry, which would be overwritten on every
