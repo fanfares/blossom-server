@@ -43,7 +43,8 @@ export interface R2ListLike {
 /** Bindings and secrets the metadata API reads. */
 export interface MetaEnv {
   blossom_metadata: D1Like;
-  BLOSSOM_R2: R2ListLike;
+  /** Absent in PR #28's branch preview, which keeps blobs on the container disk. */
+  BLOSSOM_R2?: R2ListLike;
   /** Bearer token for `/__meta` (the name PR #20 introduces). Preferred. */
   BLOSSOM_META_ADMIN_TOKEN?: string;
   /** Older name for the same bearer token; used only when the one above is unset. */
@@ -456,6 +457,9 @@ export async function handleMetadataApi(
     const max = parseIntParam(url.searchParams.get("max"), 1000, 1, 1000);
     const cursor = url.searchParams.get("cursor") ?? undefined;
 
+    if (!env.BLOSSOM_R2) {
+      return json({ error: "no R2 binding in this deployment" }, 501);
+    }
     const page = await env.BLOSSOM_R2.list({ cursor, limit: max });
     let scanned = 0;
     let imported = 0;
