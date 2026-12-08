@@ -234,6 +234,14 @@ paidStorage:
   maxDurationYears: 5
   reservationTtlSeconds: 900
 
+  # Free storage every uploader gets, in bytes. It never expires and adds to
+  # paid grants. 0 means no free tier.
+  freeQuotaBytes: 0
+  # Fixed package sizes in units, e.g. [5, 10, 20, 50, 100]. A buyer holds one
+  # package and extends or upgrades it. Empty sells any number of units.
+  # Raise maxUnitsPerPurchase to cover the largest size times the longest term.
+  packageUnits: []
+
   # Cashu acts as the Lightning invoice intermediary. Paid mint quotes are
   # recorded durably in the configured libSQL/Turso database. Configure a
   # persistent remote database for Cloudflare Containers.
@@ -242,6 +250,12 @@ paidStorage:
     # Original mint for purchases created before provider identity was stored.
     # Set this to the existing mint when upgrading a custom-mint deployment.
     legacyMintUrl: https://mint.minibits.cash/Bitcoin
+    # Optional ordered mints, best first; new invoices fall back down the list.
+    # It replaces mintUrl. Keep every mint that may still hold unsettled
+    # purchases: they are checked, claimed and forwarded at their own mint.
+    # mintUrls:
+    #   - https://mint.minibits.cash/Bitcoin
+    #   - https://cashu.cz
 
   # Once Cashu verifies the customer's invoice, mint the settled value and
   # forward it (less Lightning routing fees) to the operator wallet.

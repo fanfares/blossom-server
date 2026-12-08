@@ -1,5 +1,6 @@
 import {
   consumePaymentRateLimit,
+  PaymentThrottledError,
   type PersistPayment,
   withPaymentOperation,
 } from "../payments/operation-lock.ts";
@@ -791,7 +792,7 @@ export class PaidStorageService {
   ): Promise<void> {
     const open = await countOpenStoragePurchases(this.db, pubkey, now);
     if (open >= MAX_OPEN_STORAGE_PURCHASES) {
-      throw new RangeError(
+      throw new PaymentThrottledError(
         "Too many unpaid storage invoices are open; pay or expire one before creating another",
       );
     }

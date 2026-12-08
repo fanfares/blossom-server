@@ -172,3 +172,61 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name: "admin bulk delete carries on past a file that cannot be removed",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const dir = await Deno.makeTempDir();
+    const db = await initDb({ path: join(dir, "db") });
+    const storage = new LocalStorage(join(dir, "blobs"));
+    await storage.setup();
+    try {
+      const owner = "a".repeat(64);
+      const stuck = "1".repeat(64);
+      const removable = "2".repeat(64);
+      for (const sha256 of [stuck, removable]) {
+        await Deno.writeTextFile(join(storage.dir, sha256 + ".txt"), "abc");
+        await insertBlob(db, {
+          sha256,
+          type: "text/plain",
+          size: 3,
+          uploaded: 1,
+        }, owner);
+      }
+      const remove = storage.remove.bind(storage);
+      storage.remove = (hash, ext) =>
+        hash === stuck ? Promise.resolve(false) : remove(hash, ext);
+      const app = await buildApp(
+        db,
+        storage,
+        ConfigSchema.parse({
+          publicDomain: "http://localhost:3000",
+          dashboard: {
+            enabled: true,
+            username: "admin",
+            password: "test-password",
+            lookupRelays: [],
+          },
+        }),
+      );
+      const res = await app.request(
+        "http://localhost:3000/admin/api/users/" + owner,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: "Basic " + btoa("admin:test-password"),
+            Origin: "http://localhost:3000",
+          },
+        },
+      );
+      assertEquals(res.status, 200);
+      assertEquals(await res.json(), { success: true, deleted: 1, failed: 1 });
+      assertEquals(await storage.has(removable, "txt"), false);
+    } finally {
+      db.close();
+      await Deno.remove(dir, { recursive: true });
+    }
+  },
+});

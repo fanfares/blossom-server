@@ -4,6 +4,17 @@ export type PersistPayment = <T>(
   action: (db: Client) => Promise<T>,
 ) => Promise<T>;
 
+/** A refusal that clears by itself, so the caller may retry (HTTP 429). */
+export class PaymentThrottledError extends RangeError {
+  override name = "PaymentThrottledError";
+}
+
+/**
+ * Longer than the slowest mint fallback (five mints, each timing out on load
+ * and then on quote creation, 150s), so a quote that arrives can be saved.
+ */
+const CHECKOUT_LEASE_MS = 180_000;
+
 /** Serialize invoice issuance across processes and fence persistence after a reclaimed lease. */
 export async function withPaymentOperation<T>(
   db: Client,
@@ -19,11 +30,13 @@ export async function withPaymentOperation<T>(
         `INSERT INTO payment_operation_locks (resource, token, expires_at) VALUES (?, ?, ?)
             ON CONFLICT(resource) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at
             WHERE payment_operation_locks.expires_at <= ?`,
-      args: [resource, token, now + 60_000, now],
+      args: [resource, token, now + CHECKOUT_LEASE_MS, now],
     });
     if (result.rowsAffected === 1) break;
     if (Date.now() >= deadline) {
-      throw new RangeError("Another checkout is in progress; retry shortly");
+      throw new PaymentThrottledError(
+        "Another checkout is in progress; retry shortly",
+      );
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -83,7 +96,7 @@ export async function consumePaymentRateLimit(
         args: [resource, window, limit],
       });
       if (result.rowsAffected !== 1) {
-        throw new RangeError(
+        throw new PaymentThrottledError(
           "Payment request limit reached; retry in one minute",
         );
       }

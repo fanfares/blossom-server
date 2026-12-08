@@ -118,20 +118,22 @@ jobs:
       - name: Verify the live hostname
         run: |
           host="${{ steps.cfg.outputs.host }}"
-          for i in $(seq 1 12); do
+          # A rollout keeps the old container answering for a while, so wait for
+          # a 200 AND this commit from both the container and the Worker.
+          for i in $(seq 1 30); do
             code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "https://$host/" || true)
-            echo "attempt $i: GET / -> $code"
-            [ "$code" = "200" ] && break
+            revision=$(curl -sI --max-time 30 "https://$host/" | tr -d '\r' | awk 'tolower($1) == "x-blossom-revision:" {print $2}' || true)
+            worker_revision=$(curl -fsS --max-time 30 "https://$host/__meta/stats" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("deployProbe", ""))' || true)
+            echo "attempt $i: GET / -> $code, container $revision, worker $worker_revision"
+            [ "$code" = "200" ] && [ "$revision" = "${{ github.sha }}" ] && [ "$worker_revision" = "${{ github.sha }}" ] && break
             sleep 10
           done
           [ "$code" = "200" ] || { echo "::error::$host did not come up (last status $code)"; exit 1; }
+          [ "$revision" = "${{ github.sha }}" ] || { echo "::error::served container revision $revision differs from ${{ github.sha }}"; exit 1; }
+          [ "$worker_revision" = "${{ github.sha }}" ] || { echo "::error::served Worker revision $worker_revision differs from ${{ github.sha }}"; exit 1; }
           # The paid-storage check applies only to code that ships the
           # paid-storage routes. master (production) does not have them until
           # the Turso cutover, so there /storage/account is a 404 by design.
-          revision=$(curl -sI --max-time 30 "https://$host/" | tr -d '\r' | awk 'tolower($1) == "x-blossom-revision:" {print $2}')
-          [ "$revision" = "${{ github.sha }}" ] || { echo "::error::served container revision $revision differs from ${{ github.sha }}"; exit 1; }
-          worker_revision=$(curl -fsS --max-time 30 "https://$host/__meta/stats" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("deployProbe", ""))')
-          [ "$worker_revision" = "${{ github.sha }}" ] || { echo "::error::served Worker revision $worker_revision differs from ${{ github.sha }}"; exit 1; }
           if [ -f src/routes/paid-storage.ts ]; then
             acct=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "https://$host/storage/account" || true)
             echo "GET /storage/account -> $acct"

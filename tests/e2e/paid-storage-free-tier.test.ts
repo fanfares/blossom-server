@@ -489,3 +489,84 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name: "a refusal that will not clear by itself is 409, never 429",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    await withApp(PACKAGES, async ({ app, db, payments }) => {
+      const bought = await (await app.fetch(
+        storageRequest("/storage/purchases", {
+          storageUnits: 5,
+          durationYears: 1,
+        }),
+      )).json();
+      payments.paidQuotes.add("free-tier-quote-1");
+      await app.fetch(storageRequest(`/storage/purchases/${bought.id}`));
+      // An hour left on the package, and an upload that needs an upgrade.
+      await db.execute({
+        sql: "UPDATE storage_grants SET expires_at = ?",
+        args: [Math.floor(Date.now() / 1000) + 3600],
+      });
+      await insertBlob(db, {
+        sha256: "e".repeat(64),
+        size: 5000,
+        type: "text/plain",
+        uploaded: Math.floor(Date.now() / 1000),
+      }, getPublicKey(secretKey));
+      const refused = await put(app, secretKey, "hello");
+      assertEquals(refused.status, 409);
+      assertEquals(
+        refused.headers.get("X-Reason"),
+        "Your package ends within a day; extend it first, then upgrade",
+      );
+    });
+  },
+});
+
+Deno.test({
+  name: "throttled checkouts and payment checks answer 429",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    await withApp({}, async ({ app, db }) => {
+      const buy = (storageUnits: number) =>
+        app.fetch(
+          storageRequest("/storage/purchases", {
+            storageUnits,
+            durationYears: 1,
+          }),
+        );
+      let purchaseId = "";
+      for (let units = 1; units <= 10; units++) {
+        purchaseId = (await (await buy(units)).json()).id;
+      }
+      const eleventh = await buy(11);
+      assertEquals(eleventh.status, 429);
+      await eleventh.body?.cancel();
+
+      // Hold the clock so the one-minute window cannot roll over mid-test.
+      const realNow = Date.now;
+      const fixed = realNow();
+      Date.now = () => fixed;
+      try {
+        await db.execute({
+          sql: `INSERT OR REPLACE INTO payment_rate_limits
+                  (resource, window_start, attempts) VALUES (?, ?, 60)`,
+          args: [
+            `verify:${getPublicKey(secretKey)}`,
+            Math.floor(fixed / 60_000),
+          ],
+        });
+        const check = await app.fetch(
+          storageRequest(`/storage/purchases/${purchaseId}`),
+        );
+        assertEquals(check.status, 429);
+        await check.body?.cancel();
+      } finally {
+        Date.now = realNow;
+      }
+    });
+  },
+});

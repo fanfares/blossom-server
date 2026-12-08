@@ -396,7 +396,6 @@ export async function listStoragePurchases(
   return rs.rows.map(rowToPurchase);
 }
 
-/** Lists a bounded settlement batch independently of any browser request. */
 /** Counts a pubkey's unpaid purchases whose invoices can still be paid. */
 export async function countOpenStoragePurchases(
   db: Client,
@@ -433,6 +432,7 @@ export async function purgeExpiredStoragePurchases(
   return rs.rowsAffected ?? 0;
 }
 
+/** Lists a bounded settlement batch independently of any browser request. */
 export async function listPendingStoragePurchases(
   db: Client,
   limit = 100,

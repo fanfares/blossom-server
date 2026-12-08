@@ -157,9 +157,13 @@ directory). Environment variables can be substituted anywhere in the file using
 | `list.requireAuth`                      | `false`                              | Require Nostr auth for list requests                                                                                                                                                                                                         |
 | `list.allowListOthers`                  | `true`                               | Allow listing blobs belonging to a different pubkey                                                                                                                                                                                          |
 | `paidStorage.enabled`                   | `false`                              | Require active paid quota for `PUT`/`HEAD /upload`                                                                                                                                                                                           |
+| `paidStorage.freeQuotaBytes`            | `0`                                  | Free, non-expiring bytes every uploader gets, added to paid grants                                                                                                                                                                           |
+| `paidStorage.packageUnits`              | `[]`                                 | Fixed package sizes in GiB (one per buyer, extend or upgrade); empty sells any size                                                                                                                                                          |
 | `paidStorage.priceSats`                 | `20`                                 | Temporary Lightning launch price per 1 GiB/year unit                                                                                                                                                                                         |
 | `paidStorage.maxDurationYears`          | `5`                                  | Maximum years selectable for a capacity purchase or extension                                                                                                                                                                                |
 | `paidStorage.cashu.mintUrl`             | `https://mint.minibits.cash/Bitcoin` | Cashu mint used as the Lightning invoice and settlement-status intermediary                                                                                                                                                                  |
+| `paidStorage.cashu.mintUrls`            | —                                    | Ordered mints with fallback, replacing `mintUrl`; keep any mint that may hold unsettled purchases                                                                                                                                            |
+| `paidStorage.cashu.legacyMintUrl`       | `https://mint.minibits.cash/Bitcoin` | Mint of purchases created before the mint was stored per purchase                                                                                                                                                                            |
 | `paidStorage.treasury.enabled`          | `false`                              | Claim settled Cashu quotes and forward their value, less Lightning routing fees, to the operator wallet                                                                                                                                      |
 | `paidStorage.treasury.lightningAddress` | —                                    | Operator Lightning Address that receives paid-storage revenue; required when treasury forwarding is enabled                                                                                                                                  |
 | `media.enabled`                         | `false`                              | Enable `PUT /media` (BUD-05); requires ffmpeg for video                                                                                                                                                                                      |
@@ -380,6 +384,21 @@ storage:
     - type: "*"
       expiration: 1 week
 ```
+
+## Operating Paid Storage
+
+- **One writer.** Blob mutation locks live in the server process, so only one
+  instance may write to a bucket and database (`max_instances: 1`).
+- **Mints.** Never remove a mint from `cashu.mintUrls` while it may hold
+  unsettled purchases or payouts.
+- **Treasury data is money.** Stored proofs, blinding data and quote lock
+  secrets can recover funds; back up the database and keep it private.
+- **Rolling back.** Older builds ignore deletion records and payout leases, so
+  do not roll back while deletions or payouts are unfinished.
+- **Cached responses.** After changing how blobs are served, purge the CDN;
+  copies already downloaded cannot be recalled.
+- **Public data.** The gallery, the `/__meta` owner graph and `/list` (when
+  enabled) are public. Private files need client-side encryption.
 
 ## Authentication (BUD-11)
 

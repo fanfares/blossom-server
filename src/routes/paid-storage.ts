@@ -11,6 +11,7 @@ import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { PaidStorageService } from "../paid-storage/service.ts";
+import { PaymentThrottledError } from "../payments/operation-lock.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { assertUploadAllowed } from "../auth/upload-allowlist.ts";
 
@@ -203,6 +204,9 @@ export function buildPaidStorageRouter(
         201,
       );
     } catch (err) {
+      if (err instanceof PaymentThrottledError) {
+        return errorResponse(ctx, 429, err.message);
+      }
       if (err instanceof RangeError) {
         return errorResponse(ctx, 400, err.message);
       }
@@ -228,6 +232,9 @@ export function buildPaidStorageRouter(
       }
       return ctx.json(toPublicPurchase(purchase, service.plan.durationDays));
     } catch (err) {
+      if (err instanceof PaymentThrottledError) {
+        return errorResponse(ctx, 429, err.message);
+      }
       console.error("Failed to verify paid-storage invoice:", err);
       return errorResponse(
         ctx,

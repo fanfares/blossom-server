@@ -45,6 +45,7 @@ import {
   reserveStorageQuota,
 } from "../db/paid-storage.ts";
 import type { PaidStorageService } from "../paid-storage/service.ts";
+import { PaymentThrottledError } from "../payments/operation-lock.ts";
 import {
   startStorageReservationLease,
   type StorageReservationLease,
@@ -673,8 +674,12 @@ async function getQuotaPaymentResponse(
       "Storage checkout is settling; retry shortly",
     );
   } catch (err) {
-    if (err instanceof RangeError) {
+    // 429 is only for refusals that clear by themselves: clients retry it.
+    if (err instanceof PaymentThrottledError) {
       return errorResponse(ctx, 429, err.message);
+    }
+    if (err instanceof RangeError) {
+      return errorResponse(ctx, 409, err.message);
     }
     console.error("Failed to create storage payment challenge:", err);
     return errorResponse(ctx, 502, "Lightning invoice provider unavailable");

@@ -18,6 +18,7 @@ import {
 } from "../../src/storage/deletion.ts";
 import { withBlobMutationLock } from "../../src/utils/blob-mutation-lock.ts";
 import { buildApp } from "../../src/server.ts";
+import { withPaymentOperation } from "../../src/payments/operation-lock.ts";
 
 Deno.test("concurrent checkout across service instances enforces cap and reuses identical selections", async () => {
   const dir = await Deno.makeTempDir();
@@ -196,6 +197,27 @@ Deno.test("failed physical deletion stays hidden through metadata fallback and r
       uploaded: 1,
     }, "a".repeat(64));
     assertEquals(await isBlobDeleted(db, hash), false);
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("the checkout lease outlasts a fallback through every configured mint", async () => {
+  const dir = await Deno.makeTempDir();
+  const db = await initDb({ path: join(dir, "test.db") });
+  try {
+    const mints = ConfigSchema.parse({}).paidStorage.cashu.mintUrls?.length ??
+      5;
+    // Each mint may spend 15s loading and 15s creating a quote.
+    const worstCaseMs = Math.max(mints, 5) * 30_000;
+    const startedAt = Date.now();
+    await withPaymentOperation(db, "checkout:test", async () => {
+      const row = await db.execute(
+        "SELECT expires_at FROM payment_operation_locks",
+      );
+      assertEquals(Number(row.rows[0][0]) - startedAt > worstCaseMs, true);
+    });
   } finally {
     db.close();
     await Deno.remove(dir, { recursive: true });

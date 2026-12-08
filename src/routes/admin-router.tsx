@@ -159,22 +159,30 @@ export function buildAdminRouter(
     const blobs = await listBlobsByPubkeyAdmin(db, pubkey, { limit: 10_000 });
 
     let deleted = 0;
+    let failed = 0;
     for (const blob of blobs) {
-      await withBlobMutationLock(blob.sha256, async () => {
-        const current = await getBlob(db, blob.sha256);
-        if (current) {
-          await deleteStoredBlob(
-            db,
-            storage,
-            blob.sha256,
-            mimeToExt(current.type),
-          );
-        }
-      });
-      deleted++;
+      // One failed removal must not leave the rest in place; the prune loop
+      // retries the physical delete of anything already hidden.
+      try {
+        await withBlobMutationLock(blob.sha256, async () => {
+          const current = await getBlob(db, blob.sha256);
+          if (current) {
+            await deleteStoredBlob(
+              db,
+              storage,
+              blob.sha256,
+              mimeToExt(current.type),
+            );
+          }
+        });
+        deleted++;
+      } catch (err) {
+        console.error(`[admin] Failed to delete blob ${blob.sha256}:`, err);
+        failed++;
+      }
     }
 
-    return c.json({ success: true, deleted }, 200);
+    return c.json({ success: true, deleted, failed }, 200);
   });
 
   // POST /api/reports/:id/dismiss — dismiss report only (keep blob)
