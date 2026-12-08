@@ -33,8 +33,15 @@ export type AllowlistFetcher = () => Promise<Set<string>>;
  * every creator out on the next cold start.
  */
 export interface AllowlistSnapshotStore {
-  load(): Promise<{ pubkeys: Set<string>; fetchedAtMs: number } | null>;
-  save(pubkeys: Set<string>, fetchedAtMs: number): Promise<void>;
+  load(): Promise<
+    | { pubkeys: Set<string>; fetchedAtMs: number; suspectSinceMs?: number }
+    | null
+  >;
+  save(
+    pubkeys: Set<string>,
+    fetchedAtMs: number,
+    suspectSinceMs?: number,
+  ): Promise<void>;
 }
 
 export interface UploadAllowlist {
@@ -52,6 +59,12 @@ interface CachedList {
   fetchedAtMs: number;
   /** When the relays were last asked, accepted or not (paces refreshes). */
   checkedAtMs: number;
+  /**
+   * When a suspect (empty or collapsed) list was first seen while holding
+   * this one. The hold lasts staleSeconds from here, so a container that
+   * slept for days still holds a wiped list for a full day.
+   */
+  suspectSinceMs?: number;
 }
 
 /**
@@ -214,19 +227,25 @@ export function createUploadAllowlist(
         .then((pubkeys) => {
           const at = now();
           const previous = cached;
-          // Keep the last good list for up to staleSeconds when the new one
-          // is empty or collapsed; after that the curator's list wins, so a
-          // deliberate cut still takes effect within a day.
-          if (
-            previous && isSuspectShrink(previous.pubkeys, pubkeys) &&
-            at - previous.fetchedAtMs < config.staleSeconds * 1000
-          ) {
-            console.error(
-              `[allowlist] ALERT: the curator contact list shrank from ${previous.pubkeys.size} to ${pubkeys.size} pubkeys. ` +
-                "Keeping the last good list until it is staleSeconds old. Check the curator account's follow list.",
-            );
-            cached = { ...previous, checkedAtMs: at };
-            return previous.pubkeys;
+          // Keep the last good list for staleSeconds from when the empty or
+          // collapsed list was first seen; after that the curator's list
+          // wins, so a deliberate cut still takes effect within a day.
+          if (previous && isSuspectShrink(previous.pubkeys, pubkeys)) {
+            const since = previous.suspectSinceMs ?? at;
+            if (at - since < config.staleSeconds * 1000) {
+              console.error(
+                `[allowlist] ALERT: the curator contact list shrank from ${previous.pubkeys.size} to ${pubkeys.size} pubkeys. ` +
+                  "Keeping the last good list for staleSeconds. Check the curator account's follow list.",
+              );
+              cached = { ...previous, checkedAtMs: at, suspectSinceMs: since };
+              if (previous.suspectSinceMs === undefined) {
+                store?.save(previous.pubkeys, previous.fetchedAtMs, since)
+                  .catch((error) =>
+                    console.warn("[allowlist] Could not save the list", error)
+                  );
+              }
+              return previous.pubkeys;
+            }
           }
           cached = { pubkeys, fetchedAtMs: at, checkedAtMs: at };
           debug("[allowlist]", `refreshed: ${pubkeys.size} pubkeys`);

@@ -23,6 +23,7 @@
 import { loadConfig } from "../src/config/loader.ts";
 import { initDb } from "../src/db/client.ts";
 import { blockBlob } from "../src/storage/deletion.ts";
+import { mimeToExt } from "../src/utils/mime.ts";
 
 const extArg = Deno.args.find((a) => a.startsWith("--ext="));
 const [configPath, rawHash, reason = "cli"] = Deno.args.filter((a) =>
@@ -61,7 +62,7 @@ try {
   const host = config.publicDomain || "<host>";
   const type = typeRow.rows[0]?.[0] as string | null | undefined;
   const exts = new Set(["", extHint ?? ""]);
-  if (type) exts.add(type.split("/")[1] ?? "");
+  if (type) exts.add(mimeToExt(type));
   console.log(
     "Purge these from the Cloudflare cache (and any other extension it was shared with):",
   );

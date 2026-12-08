@@ -428,11 +428,12 @@ storage:
 
 Reports arrive at `PUT /report` and are stored in the `reports` table. Only
 reports about files this server holds are kept (others get 404), and one key may
-file 20 reports an hour (500 an hour across all keys). Every stored report
-writes a `[report] NEW REPORT` line to the container log; the dashboard is off
-in production, so that log line (or a query of `reports`) is where a report is
-first seen. The TAKE IT DOWN clock (48 hours) starts when the report arrives.
-When a file must go (NCII under the TAKE IT DOWN Act, abuse, a court order):
+file 20 reports an hour (no global cap, so throwaway keys cannot lock out a real
+request). Every stored report writes a `[report] NEW REPORT` line to the
+container log; the dashboard is off in production, so that log line (or a query
+of `reports`) is where a report is first seen. The TAKE IT DOWN clock (48 hours)
+starts when the report arrives. When a file must go (NCII under the TAKE IT DOWN
+Act, abuse, a court order):
 
 1. **Block it.** With the dashboard on, use the report's "delete blob" action or
    `POST /admin/api/blobs/<sha256>/block`. Without it (production), run

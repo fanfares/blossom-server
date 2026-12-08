@@ -18,7 +18,7 @@ export function createAllowlistSnapshotStore(
     async load() {
       const rs = await db.execute({
         sql:
-          "SELECT pubkeys, fetched_at FROM upload_allowlist_snapshots WHERE list_pubkey = ?",
+          "SELECT pubkeys, fetched_at, suspect_since FROM upload_allowlist_snapshots WHERE list_pubkey = ?",
         args: [key],
       });
       const row = rs.rows[0];
@@ -33,13 +33,21 @@ export function createAllowlistSnapshotStore(
       return {
         pubkeys: new Set(parsed as string[]),
         fetchedAtMs: Number(row[1]),
+        ...(row[2] === null || row[2] === undefined
+          ? {}
+          : { suspectSinceMs: Number(row[2]) }),
       };
     },
-    async save(pubkeys, fetchedAtMs) {
+    async save(pubkeys, fetchedAtMs, suspectSinceMs) {
       await db.execute({
         sql:
-          "INSERT OR REPLACE INTO upload_allowlist_snapshots (list_pubkey, pubkeys, fetched_at) VALUES (?, ?, ?)",
-        args: [key, JSON.stringify([...pubkeys]), fetchedAtMs],
+          "INSERT OR REPLACE INTO upload_allowlist_snapshots (list_pubkey, pubkeys, fetched_at, suspect_since) VALUES (?, ?, ?, ?)",
+        args: [
+          key,
+          JSON.stringify([...pubkeys]),
+          fetchedAtMs,
+          suspectSinceMs ?? null,
+        ],
       });
     },
   };

@@ -186,9 +186,12 @@ export function buildReportRouter(
   return app;
 }
 
-/** Reports one key may file per hour, and all keys together. */
+/**
+ * Reports one key may file per hour. There is deliberately no global cap:
+ * a few throwaway keys could fill one and lock out a real takedown request.
+ * Growth stays bounded because only stored hashes are accepted.
+ */
 const REPORTS_PER_KEY_PER_HOUR = 20;
-const REPORTS_PER_HOUR = 500;
 
 /** True when the hash is stored here, or was taken down here. */
 async function isKnownBlob(db: Client, sha256: string): Promise<boolean> {
@@ -201,8 +204,8 @@ async function isKnownBlob(db: Client, sha256: string): Promise<boolean> {
 }
 
 /**
- * Counts one report against hourly per-key and global windows (the durable
- * rate-limit table the payment routes use). False when either is spent.
+ * Counts one report against the key's hourly window (the durable rate-limit
+ * table the payment routes use). False when it is spent.
  */
 async function consumeReportAllowance(
   db: Client,
@@ -213,7 +216,6 @@ async function consumeReportAllowance(
   try {
     for (
       const [resource, limit] of [
-        ["report:global", REPORTS_PER_HOUR],
         [`report:${reporter}`, REPORTS_PER_KEY_PER_HOUR],
       ] as const
     ) {

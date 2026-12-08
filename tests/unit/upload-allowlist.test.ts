@@ -12,6 +12,7 @@
  *   - Contact-list parsing takes p tags from the newest event; a valid empty list revokes members
  *   - An empty or collapsed refresh keeps the last good list until it is staleSeconds old
  *   - The last good list is saved, and a cold start compares against the saved copy
+ *   - The hold runs a full staleSeconds from the first suspect list, even after a long sleep
  *   - A relay serving an older contact list than one already seen is refused
  * @dependencies none; fetcher and clock are injected
  * @type unit | deno
@@ -337,8 +338,13 @@ Deno.test("a wiped curator list keeps the last good list, then gives way after s
     await list.assertAllowed(goodKey);
     assertEquals(fetches, 3);
 
-    // A day after the last good list the curator's (empty) list wins.
-    clock = 86_400_000 + 1;
+    // Still held just under a day after the wiped list was first seen
+    // (at 301 s)...
+    clock = 301_000 + 86_400_000 - 1_000;
+    await list.assertAllowed(goodKey);
+    // ...and a day after it (at the next refresh), the curator's (empty)
+    // list wins.
+    clock = 301_000 + 86_400_000 + 301_000;
     let thrown: unknown;
     try {
       await list.assertAllowed(goodKey);
@@ -446,4 +452,67 @@ Deno.test("an older contact list than one already seen is refused", async () => 
   assertEquals([...(await fetchContactListPubkeys(config, pool([newer])))], [
     ALICE,
   ]);
+});
+
+Deno.test("after a long sleep a wiped list is still held for a day from when it is first seen", async () => {
+  const good = keys(290);
+  const goodKey = [...good][0];
+  const DAY = 86_400_000;
+  let saved: {
+    pubkeys: Set<string>;
+    fetchedAtMs: number;
+    suspectSinceMs?: number;
+  } | null = { pubkeys: good, fetchedAtMs: 0 };
+  const store = {
+    load: () => Promise.resolve(saved),
+    save: (
+      pubkeys: Set<string>,
+      fetchedAtMs: number,
+      suspectSinceMs?: number,
+    ) => {
+      saved = { pubkeys, fetchedAtMs, suspectSinceMs };
+      return Promise.resolve();
+    },
+  };
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    // Wakes 25 hours after the last good fetch to a wiped list: held.
+    let clock = 25 * 3_600_000;
+    const wiped = () => Promise.resolve(new Set<string>());
+    const first = createUploadAllowlist(
+      makeConfig(),
+      wiped,
+      () => clock,
+      store,
+    );
+    await first.assertAllowed(goodKey);
+    await new Promise((r) => setTimeout(r, 0));
+    assertEquals(saved!.pubkeys.size, 290);
+    assertEquals(saved!.suspectSinceMs, clock);
+
+    // Another cold start within the day keeps the original start of the hold.
+    clock += DAY - 1_000;
+    const second = createUploadAllowlist(
+      makeConfig(),
+      wiped,
+      () => clock,
+      store,
+    );
+    await second.assertAllowed(goodKey);
+    assertEquals(saved!.suspectSinceMs, 25 * 3_600_000);
+
+    // A day after the wiped list was first seen, the curator's list wins.
+    clock += 2_000;
+    const third = createUploadAllowlist(
+      makeConfig(),
+      wiped,
+      () => clock,
+      store,
+    );
+    const error = await assertRejects(() => third.assertAllowed(goodKey));
+    assertStatus(error, 403);
+  } finally {
+    console.error = originalError;
+  }
 });
