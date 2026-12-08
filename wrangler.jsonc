@@ -34,6 +34,9 @@
     // BLOSSOM_ADMIN_PASSWORD is deliberately NOT declared here. Vars and
     // secrets share one namespace, so an empty var overwrites the secret on
     // every deploy. Set it with: wrangler secret put BLOSSOM_ADMIN_PASSWORD
+    // The same goes for BLOSSOM_META_ADMIN_TOKEN, the bearer token for the
+    // admin /__meta routes (worker/meta-api.ts):
+    // wrangler secret put BLOSSOM_META_ADMIN_TOKEN --config wrangler.jsonc
   },
   "observability": {
     "enabled": true

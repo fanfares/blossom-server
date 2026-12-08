@@ -3,7 +3,7 @@
  * @covers
  *   - Production, staging and the branch preview run "free tier on, sales
  *     paused": quotas on, 500 MB free, purchasesEnabled false, treasury off
- *   - All three keep the upload allowlist on and the BUD-09 report endpoint on
+ *   - All three keep the upload allowlist on, the BUD-09 report endpoint on and /list off
  *   - The startup guard passes all three and refuses quotas without the allowlist
  *   - Config validation refuses treasury forwarding while sales are paused
  *   - The over-quota refusal names the free tier in plain words
@@ -68,6 +68,7 @@ Deno.test("every deployment runs the free tier with sales paused, the allowlist 
     );
     assert(config.uploadAllowlist.extraPubkeys.length > 0, path);
     assertEquals(config.report.enabled, true, path);
+    assertEquals(config.list.enabled, false, path);
     assertEquals(config.upload.requireAuth, true, path);
     assertEquals(config.mirror.enabled, false, path);
     assertEquals(config.media.enabled, false, path);

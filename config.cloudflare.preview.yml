@@ -77,8 +77,8 @@ delete:
   requireAuth: true
 
 list:
-  enabled: true
-  requireAuth: false
+  # Off, as in staging and production (2026-12-08).
+  enabled: false
 
 paidStorage:
   # PREVIEW: free tier on, sales paused, as in staging and production.
