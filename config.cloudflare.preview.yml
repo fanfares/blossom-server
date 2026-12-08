@@ -50,8 +50,13 @@ upload:
 # restricted to the pubkeys followed by the early-access curator's kind:3 list —
 # the same list the Fanfares API gates early access on, and the same list the
 # compose UI already checks client-side. Reads stay open for buyers.
+#
+# PREVIEW: switched OFF so any Nostr key, guests included, can buy storage and
+# upload while the storage flow is tested with different users. The allowlist
+# gates both purchases and uploads, so this one line opens both; set it back
+# to true to close the preview again. Staging and production keep it on.
 uploadAllowlist:
-  enabled: true
+  enabled: false
   listPubkey: d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
   relays:
     - wss://fanfares.nostr1.com
