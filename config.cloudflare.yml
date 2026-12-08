@@ -70,10 +70,32 @@ paidStorage:
   # Enable only after migrations, reconciliation, mint health, and legacy-user
   # quota policy have been verified in production.
   enabled: false
+  # The product the Fanfares storage page sells, the same as staging, so that
+  # switching `enabled` on (with the treasury below) is the whole cutover.
+  # Without these the server would fall back to free-form units with no free
+  # tier, which the storage page does not offer.
+  # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
+  # add to it. Files beyond it need a paid grant. Before enabling, check how
+  # many existing uploaders already use more than this: their uploads will need
+  # a package from the first upload after the cutover.
+  freeQuotaBytes: 524288000
+  # One package per buyer, extended or upgraded (prorated to its expiry).
+  packageUnits: [5, 10, 20, 50, 100]
+  # 100 GB for 5 years is the largest checkout.
+  maxUnitsPerPurchase: 500
   priceSats: 20
   maxDurationYears: 5
   cashu:
     mintUrl: https://mint.minibits.cash/Bitcoin
+    # Best first; new invoices fall back down the list when a mint fails or is
+    # rate limiting us. Never drop a mint that may hold unsettled purchases:
+    # they are checked, claimed and forwarded at their own mint.
+    mintUrls:
+      - https://mint.minibits.cash/Bitcoin
+      - https://cashu.cz
+      - https://mint.westernbtc.com
+      - https://mint.21linz.at
+      - https://mint.chorus.community
   treasury:
     # Enabling requires an explicit lightningAddress (config validation fails
     # closed without one). The revenue destination is an operator decision;
