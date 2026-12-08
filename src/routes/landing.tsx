@@ -51,23 +51,15 @@ export async function buildLandingRouter(
 
   app.get("/", (c) => {
     const tab = c.req.query("tab") ?? "overview";
-    const q = c.req.query("q") ?? "";
-    const page = Number.parseInt(c.req.query("page") ?? "1", 10);
     const reqUrl = new URL(c.req.url);
     const metadataBaseUrl = `${reqUrl.protocol}//${reqUrl.host}`;
+    // The landing page reads only the public totals (GET /__meta/stats). It
+    // never sends the /__meta admin token, so it cannot render the index.
     const handle = useWorkerMetadata
       ? new MetaApiDbHandle(metadataBaseUrl)
       : directHandle;
 
-    return c.html(
-      <LandingPage
-        db={handle}
-        config={config}
-        tab={tab}
-        q={q}
-        page={Number.isFinite(page) && page > 0 ? page : 1}
-      />,
-    );
+    return c.html(<LandingPage db={handle} config={config} tab={tab} />);
   });
 
   return app;

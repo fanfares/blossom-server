@@ -8,6 +8,7 @@
  *   - Staging uses its isolated hostname and forwards low-cost storage payments to its test wallet
  *   - Production and staging pin retention so the prune loop never deletes stored blobs
  *   - Missing deployment secrets fail configuration loading before startup
+ *   - Production and staging keep GET /list/:pubkey off (the upstream default)
  * @dependencies config loader and committed Cloudflare deployment config
  * @type unit | deno
  */
@@ -138,6 +139,19 @@ Deno.test("Cloudflare deployment configs pin retention instead of inheriting the
     ) {
       assert(getFileRule({ mimeType }, config.storage.rules) !== null);
     }
+  }
+});
+
+Deno.test("Cloudflare deployment configs keep GET /list/:pubkey off", async () => {
+  // BUD-12 calls /list optional and unrecommended, and nothing in Fanfares
+  // calls it. Left on, it lets anyone enumerate a pubkey's uploads.
+  for (
+    const config of [
+      await loadTestCloudflareConfig(),
+      await loadTestStagingConfig(),
+    ]
+  ) {
+    assertEquals(config.list.enabled, false);
   }
 });
 
