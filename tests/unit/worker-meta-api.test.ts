@@ -297,6 +297,24 @@ Deno.test("BLOSSOM_META_ADMIN_TOKEN wins; BLOSSOM_ADMIN_PASSWORD is the fallback
   await fallback?.body?.cancel();
 });
 
+Deno.test("Reindex without an R2 binding answers 501 for the token holder and 401 for anyone else", async () => {
+  const env = makeEnv({ BLOSSOM_R2: undefined });
+  const anon = await handleMetadataApi(
+    req("/__meta/reindex", { method: "POST" }),
+    env,
+    "probe",
+  );
+  assertEquals(anon?.status, 401);
+  await anon?.body?.cancel();
+  const admin = await handleMetadataApi(
+    req("/__meta/reindex", { method: "POST", auth: `Bearer ${TOKEN}` }),
+    env,
+    "probe",
+  );
+  assertEquals(admin?.status, 501);
+  await admin?.body?.cancel();
+});
+
 Deno.test("Paths outside /__meta are left for the container", async () => {
   for (
     const path of [
