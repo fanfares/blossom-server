@@ -93,13 +93,12 @@ paidStorage:
   cashu:
     mintUrl: https://mint.minibits.cash/Bitcoin
     # Best first; new invoices fall back down the list when a mint fails or is
-    # rate limiting us. The same six mints Fanfares checkout uses (fanfares-next
-    # FALLBACK_CASHU_MINT_URLS). Never drop a mint that may hold unsettled
-    # purchases: they are checked, claimed and forwarded at their own mint.
+    # rate limiting us. mint.cashu.chat is retired. Never drop a mint that may
+    # hold unsettled purchases: they are checked, claimed and forwarded at
+    # their own mint.
     mintUrls:
       - https://mint.minibits.cash/Bitcoin
       - https://cashu.cz
-      - https://mint.cashu.chat
       - https://mint.westernbtc.com
       - https://mint.21linz.at
       - https://mint.chorus.community

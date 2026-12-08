@@ -1,7 +1,7 @@
 /**
  * Keeps this server inside each Cashu mint's rate limit on quote checks.
  *
- * Nutshell mints (cashu.cz, cashu.chat, chorus and others) allow one IP about
+ * Nutshell mints (cashu.cz, chorus and others) allow one IP about
  * 20 `GET /v1/mint/quote/bolt11/{id}` a minute across every quote, and any
  * request, refused ones included, restarts the window. The server checks quotes
  * for every buyer from one IP, so it budgets asks per mint: at most
