@@ -533,12 +533,6 @@ const PaidStorageSchema = z.object({
     .max(5)
     .default(5)
     .describe("Maximum duration selectable for a purchase or extension."),
-  previewReset: z
-    .boolean()
-    .default(false)
-    .describe(
-      "TEST DEPLOYMENTS ONLY. Adds POST /storage/reset, which lets a signed-in account wipe its own purchases, package and files so a checkout can be tried again with the same key. Never enable on staging or production.",
-    ),
   reservationTtlSeconds: z
     .number()
     .int()

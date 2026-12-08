@@ -91,9 +91,6 @@ paidStorage:
   # Every uploader gets 500 MB (500 MiB) free; paid grants
   # add to it. Files beyond it need a paid grant.
   freeQuotaBytes: 524288000
-  # PREVIEW ONLY: POST /storage/reset and the page's "Reset my storage" button,
-  # so the same account can buy again. Never set this on staging or production.
-  previewReset: true
   # One package per buyer, extended or upgraded (prorated to its expiry).
   packageUnits: [5, 10, 20, 50, 100]
   # 100 GB for 5 years is the largest checkout.
