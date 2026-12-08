@@ -1,4 +1,5 @@
 import { Container } from "@cloudflare/containers";
+import { d1One, handleMetadataApi, upsertDescriptor } from "./meta-api.ts";
 
 const HEX_64_RE = /^[a-f0-9]{64}$/;
 const DEPLOY_PROBE = "cd-check-2026-06-12-b";
@@ -14,43 +15,10 @@ type Env = {
   TURSO_AUTH_TOKEN?: string;
   BLOSSOM_PUBLIC_DOMAIN?: string;
   BLOSSOM_ADMIN_PASSWORD?: string;
+  /** Bearer token for /__meta admin reads and reindex; see worker/meta-api.ts. */
+  BLOSSOM_META_ADMIN_TOKEN?: string;
   BLOSSOM_APP: DurableObjectNamespace<BlossomAppContainer>;
 };
-
-interface BlobDescriptor {
-  sha256: string;
-  size: number;
-  type: string | null;
-  uploaded: number;
-}
-
-function json(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json; charset=UTF-8" },
-  });
-}
-
-function extToMime(ext: string | null): string | null {
-  if (!ext) return null;
-  const map: Record<string, string> = {
-    txt: "text/plain",
-    json: "application/json",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    png: "image/png",
-    gif: "image/gif",
-    webp: "image/webp",
-    svg: "image/svg+xml",
-    mp4: "video/mp4",
-    webm: "video/webm",
-    mp3: "audio/mpeg",
-    m4a: "audio/mp4",
-    wav: "audio/wav",
-    pdf: "application/pdf",
-  };
-  return map[ext.toLowerCase()] ?? null;
-}
 
 function parseBlobPath(
   pathname: string,
@@ -71,69 +39,6 @@ function parsePubkeyFromAuth(authHeader: string | null): string | null {
   } catch {
     return null;
   }
-}
-
-async function d1One(
-  db: D1Database,
-  sql: string,
-  args: Array<string | number> = [],
-): Promise<Record<string, unknown> | null> {
-  const result = await db.prepare(sql).bind(...args).all<
-    Record<string, unknown>
-  >();
-  return result.results[0] ?? null;
-}
-
-async function d1All(
-  db: D1Database,
-  sql: string,
-  args: Array<string | number> = [],
-): Promise<Record<string, unknown>[]> {
-  const result = await db.prepare(sql).bind(...args).all<
-    Record<string, unknown>
-  >();
-  return result.results;
-}
-
-function parseIntParam(
-  value: string | null,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (!value) return fallback;
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.min(max, n));
-}
-
-async function upsertDescriptor(
-  env: Env,
-  descriptor: BlobDescriptor,
-  owner: string,
-): Promise<void> {
-  const db = env.blossom_metadata;
-  await db.batch([
-    db.prepare(
-      "INSERT OR IGNORE INTO blobs (sha256, size, type, uploaded) VALUES (?, ?, ?, ?)",
-    ).bind(
-      descriptor.sha256,
-      descriptor.size,
-      descriptor.type,
-      descriptor.uploaded,
-    ),
-    db.prepare("INSERT OR IGNORE INTO owners (blob, pubkey) VALUES (?, ?)")
-      .bind(
-        descriptor.sha256,
-        owner,
-      ),
-    db.prepare(
-      "INSERT OR REPLACE INTO accessed (blob, timestamp) VALUES (?, ?)",
-    ).bind(
-      descriptor.sha256,
-      descriptor.uploaded,
-    ),
-  ]);
 }
 
 async function touchAccess(
@@ -168,308 +73,6 @@ async function removeOwnerOrBlob(
   }
 }
 
-/**
- * Compares two secrets without leaking their contents or length through timing.
- * Both sides are hashed first so the comparison runs over fixed-length digests.
- */
-async function constantTimeEqual(a: string, b: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-  const [da, db] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(a)),
-    crypto.subtle.digest("SHA-256", encoder.encode(b)),
-  ]);
-  const x = new Uint8Array(da);
-  const y = new Uint8Array(db);
-  let diff = x.length ^ y.length;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
-  return diff === 0;
-}
-
-/**
- * Gates a `/__meta` admin operation on the configured bearer secret.
- *
- * Fails closed when BLOSSOM_ADMIN_PASSWORD is missing or empty. The previous
- * `if (adminPassword.length > 0)` form skipped the check entirely when the
- * secret was unset, and wrangler.jsonc shipped it as an empty `vars` entry, so
- * the gate was open in the deployed configuration and any redeploy would
- * overwrite a correctly set secret back to "".
- *
- * @returns A Response to return immediately, or null when the caller is authorized.
- */
-async function requireMetaAdmin(
-  request: Request,
-  env: Env,
-): Promise<Response | null> {
-  const adminPassword = env.BLOSSOM_ADMIN_PASSWORD;
-  if (typeof adminPassword !== "string" || adminPassword.length === 0) {
-    console.error(
-      "Refusing /__meta admin request: BLOSSOM_ADMIN_PASSWORD is not configured",
-    );
-    return json({ error: "server configuration error" }, 500);
-  }
-
-  const auth = request.headers.get("authorization") ?? "";
-  if (!(await constantTimeEqual(auth, `Bearer ${adminPassword}`))) {
-    return json({ error: "unauthorized" }, 401);
-  }
-
-  return null;
-}
-
-async function handleMetadataApi(
-  request: Request,
-  env: Env,
-): Promise<Response | null> {
-  const url = new URL(request.url);
-  const pathname = url.pathname;
-  const db = env.blossom_metadata;
-
-  if (pathname === "/__meta/stats" && request.method === "GET") {
-    const row = await d1One(
-      db,
-      `SELECT
-         COUNT(*) AS blobCount,
-         COALESCE(SUM(size), 0) AS totalSize,
-         COUNT(CASE WHEN uploaded > unixepoch() - 86400 THEN 1 END) AS dailyUploads
-       FROM blobs`,
-    );
-    return json({
-      blobCount: Number(row?.blobCount ?? 0),
-      totalSize: Number(row?.totalSize ?? 0),
-      dailyUploads: Number(row?.dailyUploads ?? 0),
-      deployProbe: DEPLOY_PROBE,
-    });
-  }
-
-  if (pathname === "/__meta/blobs" && request.method === "GET") {
-    const limit = parseIntParam(url.searchParams.get("limit"), 24, 1, 200);
-    const offset = parseIntParam(
-      url.searchParams.get("offset"),
-      0,
-      0,
-      1_000_000,
-    );
-    const q = url.searchParams.get("q")?.trim() ?? "";
-    const sort = (url.searchParams.get("sort") ?? "uploaded").toLowerCase();
-    const dir = (url.searchParams.get("dir") ?? "DESC").toUpperCase() === "ASC"
-      ? "ASC"
-      : "DESC";
-
-    const sortCol = ["sha256", "type", "size", "uploaded"].includes(sort)
-      ? sort
-      : "uploaded";
-
-    const types = (url.searchParams.get("type") ?? "")
-      .split(",")
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0);
-
-    const conditions: string[] = [];
-    const args: Array<string | number> = [];
-    if (q) {
-      if (HEX_64_RE.test(q)) {
-        conditions.push("b.sha256 = ?");
-        args.push(q);
-      } else {
-        conditions.push("(b.sha256 LIKE ? OR b.type LIKE ?)");
-        args.push(`%${q}%`, `%${q}%`);
-      }
-    }
-    if (types.length === 1) {
-      conditions.push("b.type = ?");
-      args.push(types[0]);
-    } else if (types.length > 1) {
-      conditions.push(`b.type IN (${types.map(() => "?").join(",")})`);
-      args.push(...types);
-    }
-
-    const where = conditions.length > 0
-      ? `WHERE ${conditions.join(" AND ")}`
-      : "";
-    const rows = await d1All(
-      db,
-      `SELECT b.sha256, b.size, b.type, b.uploaded,
-              COALESCE(GROUP_CONCAT(o.pubkey, ','), '') AS owners
-       FROM blobs b
-       LEFT JOIN owners o ON o.blob = b.sha256
-       ${where}
-       GROUP BY b.sha256
-       ORDER BY b.${sortCol} ${dir}
-       LIMIT ? OFFSET ?`,
-      [...args, limit, offset],
-    );
-
-    return json({
-      items: rows.map((r) => ({
-        sha256: String(r.sha256 ?? ""),
-        size: Number(r.size ?? 0),
-        type: r.type ? String(r.type) : null,
-        uploaded: Number(r.uploaded ?? 0),
-        owners: r.owners
-          ? String(r.owners).split(",").filter((v) => v.length > 0)
-          : [],
-      })),
-    });
-  }
-
-  if (pathname === "/__meta/blobs/count" && request.method === "GET") {
-    const q = url.searchParams.get("q")?.trim() ?? "";
-    const types = (url.searchParams.get("type") ?? "")
-      .split(",")
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0);
-
-    const conditions: string[] = [];
-    const args: Array<string | number> = [];
-    if (q) {
-      if (HEX_64_RE.test(q)) {
-        conditions.push("sha256 = ?");
-        args.push(q);
-      } else {
-        conditions.push("(sha256 LIKE ? OR type LIKE ?)");
-        args.push(`%${q}%`, `%${q}%`);
-      }
-    }
-    if (types.length === 1) {
-      conditions.push("type = ?");
-      args.push(types[0]);
-    } else if (types.length > 1) {
-      conditions.push(`type IN (${types.map(() => "?").join(",")})`);
-      args.push(...types);
-    }
-
-    const where = conditions.length > 0
-      ? `WHERE ${conditions.join(" AND ")}`
-      : "";
-    const row = await d1One(
-      db,
-      `SELECT COUNT(*) AS count FROM blobs ${where}`,
-      args,
-    );
-    return json({ count: Number(row?.count ?? 0) });
-  }
-
-  if (pathname === "/__meta/users" && request.method === "GET") {
-    const limit = parseIntParam(url.searchParams.get("limit"), 24, 1, 200);
-    const offset = parseIntParam(
-      url.searchParams.get("offset"),
-      0,
-      0,
-      1_000_000,
-    );
-    const q = url.searchParams.get("q")?.trim() ?? "";
-    const pubkey = url.searchParams.get("pubkey")?.trim() ?? "";
-    const dir = (url.searchParams.get("dir") ?? "ASC").toUpperCase() === "DESC"
-      ? "DESC"
-      : "ASC";
-
-    const conditions: string[] = [];
-    const args: Array<string | number> = [];
-    if (q) {
-      conditions.push("o.pubkey LIKE ?");
-      args.push(`%${q}%`);
-    }
-    if (pubkey) {
-      conditions.push("o.pubkey = ?");
-      args.push(pubkey);
-    }
-
-    const where = conditions.length > 0
-      ? `WHERE ${conditions.join(" AND ")}`
-      : "";
-    const rows = await d1All(
-      db,
-      `SELECT o.pubkey, COALESCE(GROUP_CONCAT(o.blob, ','), '') AS blobs
-       FROM owners o
-       ${where}
-       GROUP BY o.pubkey
-       ORDER BY o.pubkey ${dir}
-       LIMIT ? OFFSET ?`,
-      [...args, limit, offset],
-    );
-
-    return json({
-      items: rows.map((r) => ({
-        pubkey: String(r.pubkey ?? ""),
-        blobs: r.blobs
-          ? String(r.blobs).split(",").filter((v) => v.length > 0)
-          : [],
-      })),
-    });
-  }
-
-  if (pathname === "/__meta/users/count" && request.method === "GET") {
-    const q = url.searchParams.get("q")?.trim() ?? "";
-    const pubkey = url.searchParams.get("pubkey")?.trim() ?? "";
-
-    const conditions: string[] = [];
-    const args: Array<string | number> = [];
-    if (q) {
-      conditions.push("pubkey LIKE ?");
-      args.push(`%${q}%`);
-    }
-    if (pubkey) {
-      conditions.push("pubkey = ?");
-      args.push(pubkey);
-    }
-
-    const where = conditions.length > 0
-      ? `WHERE ${conditions.join(" AND ")}`
-      : "";
-    const row = await d1One(
-      db,
-      `SELECT COUNT(DISTINCT pubkey) AS count FROM owners ${where}`,
-      args,
-    );
-    return json({ count: Number(row?.count ?? 0) });
-  }
-
-  if (pathname === "/__meta/reindex" && request.method === "POST") {
-    const unauthorized = await requireMetaAdmin(request, env);
-    if (unauthorized) return unauthorized;
-
-    const owner = url.searchParams.get("owner")?.trim() || "recovered-r2";
-    const max = parseIntParam(url.searchParams.get("max"), 1000, 1, 1000);
-    const cursor = url.searchParams.get("cursor") ?? undefined;
-
-    const page = await env.BLOSSOM_R2.list({ cursor, limit: max });
-    let scanned = 0;
-    let imported = 0;
-    let skipped = 0;
-
-    for (const obj of page.objects) {
-      scanned += 1;
-      const base = obj.key.split("/").pop() ?? obj.key;
-      const m = base.match(/^([a-f0-9]{64})(?:\.([A-Za-z0-9]+))?$/);
-      if (!m) {
-        skipped += 1;
-        continue;
-      }
-      const hash = m[1];
-      const ext = m[2] ?? null;
-      const uploaded = Math.floor(obj.uploaded.getTime() / 1000);
-      const descriptor: BlobDescriptor = {
-        sha256: hash,
-        size: obj.size,
-        type: extToMime(ext),
-        uploaded,
-      };
-      await upsertDescriptor(env, descriptor, owner);
-      imported += 1;
-    }
-
-    return json({
-      scanned,
-      imported,
-      skipped,
-      nextCursor: page.truncated ? page.cursor : null,
-      done: !page.truncated,
-    });
-  }
-
-  return null;
-}
-
 async function syncFromUploadResponse(
   request: Request,
   response: Response,
@@ -499,7 +102,11 @@ async function syncFromUploadResponse(
 
   const owner = parsePubkeyFromAuth(request.headers.get("authorization")) ??
     "anonymous";
-  await upsertDescriptor(env, { sha256, size, type, uploaded }, owner);
+  await upsertDescriptor(
+    env.blossom_metadata,
+    { sha256, size, type, uploaded },
+    owner,
+  );
 }
 
 async function syncAccessFromBlobRead(
@@ -563,7 +170,9 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<Response> {
-    const metaResponse = await handleMetadataApi(request, env);
+    // Every /__meta path is answered here (gated in worker/meta-api.ts) and
+    // never forwarded to the container.
+    const metaResponse = await handleMetadataApi(request, env, DEPLOY_PROBE);
     if (metaResponse) return metaResponse;
 
     // Keep blob upload/download paths on the existing container runtime.

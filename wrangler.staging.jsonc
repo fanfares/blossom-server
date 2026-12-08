@@ -68,7 +68,9 @@
     "BLOSSOM_PUBLIC_DOMAIN": "staging.blossom.fanfares.live"
     // BLOSSOM_ADMIN_PASSWORD stays a secret, never a var (an empty var
     // overwrites the secret on every deploy — vars and secrets share a
-    // namespace).
+    // namespace). Same for BLOSSOM_META_ADMIN_TOKEN, the bearer token for the
+    // admin /__meta routes (worker/meta-api.ts); it falls back to
+    // BLOSSOM_ADMIN_PASSWORD when unset.
   },
   "observability": {
     "enabled": true

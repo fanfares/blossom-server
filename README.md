@@ -294,14 +294,29 @@ In this deployment mode, the Worker exposes a metadata API backed by D1 at
 `/__meta/*` and keeps it in sync while forwarding blob I/O to the existing
 container runtime:
 
-- `GET /__meta/stats`
-- `GET /__meta/blobs`
-- `GET /__meta/blobs/count`
-- `GET /__meta/users`
-- `GET /__meta/users/count`
+- `GET /__meta/stats` (public: blob count, total size, uploads today)
+- `GET /__meta/blobs` (admin token)
+- `GET /__meta/blobs/count` (admin token)
+- `GET /__meta/users` (admin token)
+- `GET /__meta/users/count` (admin token)
+- `POST /__meta/reindex` (admin token)
 
-Dashboard reads are routed through that Worker metadata API, while blob bytes
-(`PUT /upload`, `GET /:sha256`, etc.) still use the container + R2 path.
+Only `GET /__meta/stats` is public; the landing page uses it for its totals.
+Every other `/__meta` path (any method, any spelling) needs
+`Authorization: Bearer <token>` and answers 401 without it, because the index
+lists every uploader pubkey and every blob hash, including blobs that were
+never posted. The public landing page shows no blob or pubkey lists.
+
+The token is the Worker secret `BLOSSOM_META_ADMIN_TOKEN`, or
+`BLOSSOM_ADMIN_PASSWORD` when that is not set. With neither set, the admin
+routes fail closed with 500:
+
+```sh
+wrangler secret put BLOSSOM_META_ADMIN_TOKEN --config wrangler.jsonc
+```
+
+Blob bytes (`PUT /upload`, `GET /:sha256`, etc.) still use the container + R2
+path.
 
 ### Recover Dashboard Metadata From Existing R2 Objects
 
@@ -318,18 +333,12 @@ Optional query parameters:
 - `limit` max objects per run (default `100000`, page size is internal)
 - `dryRun=true` to scan without writing
 
-`BLOSSOM_ADMIN_PASSWORD` is **required**. The endpoint fails closed with 500
-when it is unset, so set it as a secret (never as a `vars` entry, which would be
-overwritten on every deploy):
+It needs the same admin token as the other `/__meta` admin routes (above). Set
+it as a secret, never as a `vars` entry, which would be overwritten on every
+deploy. Then authorize every request:
 
 ```sh
-wrangler secret put BLOSSOM_ADMIN_PASSWORD
-```
-
-Then authorize every request:
-
-```sh
--H "Authorization: Bearer <admin-password>"
+-H "Authorization: Bearer <token>"
 ```
 
 Legacy local script (useful outside Worker runtime):
