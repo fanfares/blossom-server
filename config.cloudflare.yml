@@ -51,7 +51,10 @@ delete:
   requireAuth: true
 
 list:
-  enabled: true
+  # Off, the upstream default (2026-12-08). BUD-12 calls GET /list optional and
+  # unrecommended, and nothing in Fanfares calls it. If a client ever needs it,
+  # turn it on with requireAuth: true and allowListOthers: false.
+  enabled: false
   requireAuth: false
 
 media:

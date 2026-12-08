@@ -4,6 +4,7 @@
  *   - Production upload, mirror, and delete endpoints require BUD-11 authentication
  *   - Production BUD-11 server scoping uses the canonical Fanfares hostname
  *   - Production writes are restricted to the early-access pubkey allowlist
+ *   - Production keeps GET /list/:pubkey off (the upstream default)
  * @dependencies config loader and committed Cloudflare deployment config
  * @type unit | deno
  */
@@ -32,4 +33,11 @@ Deno.test("Cloudflare deployment config restricts writes to the pubkey allowlist
   // Break-glass access must exist so a list or relay problem cannot lock the
   // operator out of their own server.
   assertEquals(config.uploadAllowlist.extraPubkeys.length > 0, true);
+});
+
+Deno.test("Cloudflare deployment config keeps GET /list/:pubkey off", async () => {
+  // BUD-12 calls /list optional and unrecommended, and nothing in Fanfares
+  // calls it. Left on, it lets anyone enumerate a pubkey's uploads.
+  const config = await loadConfig("config.cloudflare.yml");
+  assertEquals(config.list.enabled, false);
 });
