@@ -8,7 +8,11 @@
  * 500 MB on our domain with no screening. That is how the branch preview
  * became an open file host on 2026-12-07. The owner ruled (2026-12-08) that
  * the allowlist is a prerequisite everywhere, testing included, so there is
- * deliberately no override.
+ * deliberately no override when quotas are on.
+ *
+ * With quotas off and the allowlist off, every key gets unlimited storage,
+ * which is worse still; that needs `uploadAllowlist.openUploads: true` (or
+ * `upload.requirePubkeyInRule`), meant for local development only.
  */
 
 import type { Config } from "./schema.ts";
@@ -37,6 +41,14 @@ export function deploymentProblems(config: Config): string[] {
         "uploadAllowlist is enabled but has neither a listPubkey nor any extraPubkeys, so nobody could upload.",
       );
     }
+  } else if (
+    writes && !config.uploadAllowlist.enabled &&
+    !config.uploadAllowlist.openUploads && !config.upload.requirePubkeyInRule
+  ) {
+    problems.push(
+      "uploads are on but uploadAllowlist.enabled is false, so any generated key could store unlimited files. " +
+        "Turn the allowlist on, or set uploadAllowlist.openUploads: true for local development.",
+    );
   }
   return problems;
 }

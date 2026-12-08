@@ -17,6 +17,9 @@
  *     and /storage/account reports canUpload false for it
  *   - with paid storage off entirely, purchases are refused with no mint call
  *   - a taken-down hash cannot be uploaded again and is not served
+ *   - a legacy object with no metadata row is hidden by a block alone, and
+ *     its bytes are queued for deletion when the extension is given
+ *   - an upload that races a block cannot clear the block's tombstone
  */
 
 import { assert, assertEquals } from "@std/assert";
@@ -35,6 +38,7 @@ import { initDb } from "../../src/db/client.ts";
 import type { LightningQuoteProvider } from "../../src/payments/cashu.ts";
 import { buildApp } from "../../src/server.ts";
 import { blockBlob } from "../../src/storage/deletion.ts";
+import { insertBlob } from "../../src/db/blobs.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import { initPool } from "../../src/workers/pool.ts";
 
@@ -95,7 +99,9 @@ type Db = Awaited<ReturnType<typeof initDb>>;
 
 async function withApp(
   paidStorage: Record<string, unknown>,
-  run: (ctx: { app: App; db: Db; mint: CountingMint }) => Promise<void>,
+  run: (
+    ctx: { app: App; db: Db; mint: CountingMint; storage: LocalStorage },
+  ) => Promise<void>,
 ) {
   const tmpDir = await Deno.makeTempDir({ prefix: "blossom_paused_" });
   const dbConfig = { path: join(tmpDir, "test.db") };
@@ -131,7 +137,7 @@ async function withApp(
   );
   const app = await buildApp(db, storage, config, { paymentProvider: mint });
   try {
-    await run({ app, db, mint });
+    await run({ app, db, mint, storage });
   } finally {
     setUploadAllowlistFetcherForTests(config);
     pool.shutdown();
@@ -422,6 +428,64 @@ Deno.test({
         (await app.fetch(new Request(`http://localhost/${hash}`))).status,
         404,
       );
+    });
+  },
+});
+
+Deno.test({
+  ...e2e,
+  name:
+    "takedown: a legacy object with no metadata row is hidden, and its bytes queued for deletion",
+  async fn() {
+    await withApp({}, async ({ app, db, storage }) => {
+      const body = new TextEncoder().encode("legacy bytes");
+      const hash = await sha256Hex(body);
+      const src = await Deno.makeTempFile();
+      await Deno.writeFile(src, body);
+      await storage.commitFile(src, hash, "txt");
+      const url = `http://localhost/${hash}.txt`;
+      // Served from storage alone: there is no blobs row.
+      assertEquals((await app.fetch(new Request(url))).status, 200);
+      assertEquals(await countRows(db, "blobs"), 0);
+
+      // The block alone hides it (no tombstone exists yet).
+      assertEquals(await blockBlob(db, hash, "test"), false);
+      assertEquals(await countRows(db, "blob_deletions"), 0);
+      assertEquals((await app.fetch(new Request(url))).status, 404);
+
+      // With the extension, the prune loop gets a tombstone to delete.
+      await blockBlob(db, hash, "test", "txt");
+      const tomb = await db.execute({
+        sql:
+          "SELECT extension, cleanup_done FROM blob_deletions WHERE sha256 = ?",
+        args: [hash],
+      });
+      assertEquals(tomb.rows.map((r) => [r[0], Number(r[1])]), [["txt", 0]]);
+    });
+  },
+});
+
+Deno.test({
+  ...e2e,
+  name: "takedown: an upload racing a block cannot clear its tombstone",
+  async fn() {
+    await withApp({}, async ({ db }) => {
+      const hash = "e".repeat(64);
+      await insertBlob(db, {
+        sha256: hash,
+        size: 3,
+        type: "text/plain",
+        uploaded: 1,
+      }, getPublicKey(member));
+      assert(await blockBlob(db, hash, "test"));
+      // The container's insert lands after the block (CLI race).
+      await insertBlob(db, {
+        sha256: hash,
+        size: 3,
+        type: "text/plain",
+        uploaded: 2,
+      }, getPublicKey(member));
+      assertEquals(await countRows(db, "blob_deletions"), 1);
     });
   },
 });

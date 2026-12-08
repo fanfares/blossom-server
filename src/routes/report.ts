@@ -132,8 +132,31 @@ export function buildReportRouter(
       );
     }
 
+    // Only files this server holds (or has taken down) can be acted on, so
+    // reports about any other hash are not stored.
+    const known: typeof xTags = [];
+    for (const tag of xTags) {
+      if (await isKnownBlob(db, tag[1])) known.push(tag);
+    }
+    if (known.length === 0) {
+      return errorResponse(
+        ctx,
+        404,
+        "No reported blob is stored on this server",
+      );
+    }
+
+    // Any key can report, and each report is durable: cap how often.
+    if (!(await consumeReportAllowance(db, reporter))) {
+      return errorResponse(
+        ctx,
+        429,
+        "Too many reports from this key; try again in an hour",
+      );
+    }
+
     // Insert one row per x tag. INSERT OR IGNORE makes this idempotent.
-    for (const [, blobHash, reportType] of xTags) {
+    for (const [, blobHash, reportType] of known) {
       const type =
         reportType && (REPORT_TYPES as readonly string[]).includes(reportType)
           ? (reportType as ReportType)
@@ -149,8 +172,70 @@ export function buildReportRouter(
       });
     }
 
+    // The dashboard is off in production, so the log is where a report is
+    // first seen. The TAKE IT DOWN clock (48 hours) starts now.
+    console.error(
+      `[report] NEW REPORT ${eventId} from ${reporter} for ${
+        known.map((t) => `${t[1]}${t[2] ? ` (${t[2]})` : ""}`).join(", ")
+      }: act within 48 hours (README, "Takedowns")`,
+    );
+
     return ctx.json({ success: true }, 200);
   });
 
   return app;
+}
+
+/** Reports one key may file per hour, and all keys together. */
+const REPORTS_PER_KEY_PER_HOUR = 20;
+const REPORTS_PER_HOUR = 500;
+
+/** True when the hash is stored here, or was taken down here. */
+async function isKnownBlob(db: Client, sha256: string): Promise<boolean> {
+  const rs = await db.execute({
+    sql: "SELECT 1 FROM blobs WHERE sha256 = ? " +
+      "UNION ALL SELECT 1 FROM blob_blocks WHERE sha256 = ? LIMIT 1",
+    args: [sha256, sha256],
+  });
+  return rs.rows.length > 0;
+}
+
+/**
+ * Counts one report against hourly per-key and global windows (the durable
+ * rate-limit table the payment routes use). False when either is spent.
+ */
+async function consumeReportAllowance(
+  db: Client,
+  reporter: string,
+): Promise<boolean> {
+  const window = Math.floor(Date.now() / 3_600_000);
+  const tx = await db.transaction("write");
+  try {
+    for (
+      const [resource, limit] of [
+        ["report:global", REPORTS_PER_HOUR],
+        [`report:${reporter}`, REPORTS_PER_KEY_PER_HOUR],
+      ] as const
+    ) {
+      const result = await tx.execute({
+        sql:
+          `INSERT INTO payment_rate_limits (resource, window_start, attempts) VALUES (?, ?, 1)
+              ON CONFLICT(resource) DO UPDATE SET window_start = excluded.window_start,
+                attempts = CASE WHEN window_start = excluded.window_start THEN attempts + 1 ELSE 1 END
+              WHERE window_start != excluded.window_start OR attempts < ?`,
+        args: [resource, window, limit],
+      });
+      if (result.rowsAffected !== 1) {
+        await tx.rollback();
+        return false;
+      }
+    }
+    await tx.commit();
+    return true;
+  } catch (error) {
+    await tx.rollback();
+    throw error;
+  } finally {
+    tx.close();
+  }
 }

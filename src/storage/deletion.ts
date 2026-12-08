@@ -44,15 +44,22 @@ export async function isBlobBlocked(
  * Edge caches still hold copies (blob responses are immutable for a year):
  * purge them at Cloudflare as the README takedown runbook says.
  *
+ * Without a metadata row (legacy objects, or bytes whose row was lost) the
+ * stored extension is unknown; pass `extHint` (the extension the file was
+ * served with, "" for a bare hash) so the stored copy is deleted too.
+ * Without it the block still hides the file, but the bytes stay.
+ *
  * @param db Server database.
  * @param sha256 Lowercase hex hash.
  * @param reason Short operator note, e.g. a report id. Never personal data.
- * @returns Whether a stored blob was hidden by this call.
+ * @param extHint Stored extension to delete when there is no metadata row.
+ * @returns Whether a stored blob row was hidden by this call.
  */
 export async function blockBlob(
   db: Client,
   sha256: string,
   reason: string,
+  extHint?: string,
 ): Promise<boolean> {
   const now = Math.floor(Date.now() / 1000);
   const existing = await db.execute({
@@ -64,16 +71,21 @@ export async function blockBlob(
       "INSERT OR IGNORE INTO blob_blocks (sha256, reason, blocked_at) VALUES (?, ?, ?)",
     args: [sha256, reason, now],
   }];
+  const ext = existing.rows.length > 0
+    ? mimeToExt(existing.rows[0][0] as string | null)
+    : extHint;
+  if (ext !== undefined) {
+    statements.push({
+      sql:
+        "INSERT OR REPLACE INTO blob_deletions (sha256, extension, deleted_at, cleanup_done) VALUES (?, ?, ?, 0)",
+      args: [sha256, ext, now],
+    });
+  }
   if (existing.rows.length > 0) {
-    const type = existing.rows[0][0] as string | null;
-    statements.push(
-      {
-        sql:
-          "INSERT OR REPLACE INTO blob_deletions (sha256, extension, deleted_at, cleanup_done) VALUES (?, ?, ?, 0)",
-        args: [sha256, mimeToExt(type), now],
-      },
-      { sql: "DELETE FROM blobs WHERE sha256 = ?", args: [sha256] },
-    );
+    statements.push({
+      sql: "DELETE FROM blobs WHERE sha256 = ?",
+      args: [sha256],
+    });
   }
   await db.batch(statements, "write");
   return existing.rows.length > 0;

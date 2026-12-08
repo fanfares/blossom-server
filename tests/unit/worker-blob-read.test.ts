@@ -7,6 +7,7 @@
  *   - R2 keys follow S3Storage.objectKey(), including the bare-hash key for an empty extension
  *   - Edge reads record access in Turso (prune loop) and the D1 mirror
  *   - The Worker's stored-extension table agrees with mimeToExt()
+ *   - The Worker's Turso lookup SQL treats a takedown block as deleted
  * @dependencies worker/blob-read.ts, worker/edge-blobs.ts, worker/turso.ts with fake R2 and Turso
  * @type unit | deno
  */
@@ -447,5 +448,45 @@ Deno.test("pipelineUrl maps libsql URLs to the HTTP pipeline endpoint", () => {
 Deno.test("Worker stored-extension table agrees with mimeToExt()", () => {
   for (const [mime, ext] of Object.entries(STORED_EXT_BY_MIME)) {
     assertEquals(ext, mimeToExt(mime), mime);
+  }
+});
+
+Deno.test("the Worker's Turso lookup treats a takedown block as deleted, with or without a tombstone", async () => {
+  const { BLOB_LOOKUP_SQL } = await import("../../worker/turso.ts");
+  const { initDb } = await import("../../src/db/client.ts");
+  const dir = await Deno.makeTempDir({ prefix: "blossom_lookup_" });
+  const db = await initDb({ path: `${dir}/test.db` });
+  try {
+    const lookup = async (hash: string) =>
+      (await db.execute({ sql: BLOB_LOOKUP_SQL, args: [hash, hash, hash] }))
+        .rows[0];
+    await db.execute({
+      sql:
+        "INSERT INTO blobs (sha256, size, type, uploaded) VALUES (?, 10, 'text/plain', 1)",
+      args: [HASH],
+    });
+    assertEquals(Number((await lookup(HASH)).deleted), 0);
+    assertEquals(Number((await lookup(HASH)).size), 10);
+
+    // Blocked, with the metadata row still present and no tombstone.
+    await db.execute({
+      sql:
+        "INSERT INTO blob_blocks (sha256, reason, blocked_at) VALUES (?, 't', 1)",
+      args: [HASH],
+    });
+    assertEquals(Number((await lookup(HASH)).deleted), 1);
+
+    // Blocked with no metadata row at all (legacy object).
+    const legacy = "b".repeat(64);
+    await db.execute({
+      sql:
+        "INSERT INTO blob_blocks (sha256, reason, blocked_at) VALUES (?, 't', 1)",
+      args: [legacy],
+    });
+    assertEquals(Number((await lookup(legacy)).deleted), 1);
+    assertEquals(Number((await lookup("c".repeat(64))).deleted), 0);
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
   }
 });

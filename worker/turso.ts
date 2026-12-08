@@ -143,7 +143,7 @@ export async function tursoExecute(
 // A takedown block (blob_blocks) hides a hash exactly like a tombstone. If the
 // table is missing (container not yet migrated) the query fails and the
 // container answers, which checks both.
-const BLOB_LOOKUP_SQL =
+export const BLOB_LOOKUP_SQL =
   `SELECT (EXISTS(SELECT 1 FROM blob_deletions WHERE sha256 = ?)
           OR EXISTS(SELECT 1 FROM blob_blocks WHERE sha256 = ?)) AS deleted,
        b.size AS size, b.type AS type, b.uploaded AS uploaded

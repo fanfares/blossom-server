@@ -166,6 +166,23 @@ upload:
   requirePubkeyInRule: false
 
 # ---------------------------------------------------------------------------
+# Upload allowlist
+# ---------------------------------------------------------------------------
+
+uploadAllowlist:
+  # Restrict uploads, mirror and media to keys followed by listPubkey's kind:3
+  # contact list (plus extraPubkeys). Reads are never restricted.
+  enabled: false
+  # listPubkey: <hex pubkey of the curator account>
+  # relays: [wss://relay.example.com]
+  # extraPubkeys: [<operator hex pubkey>]
+  #
+  # With the allowlist off, the server refuses to start unless this is true
+  # (or upload.requirePubkeyInRule is on): any signed key could store files.
+  # Fine on a laptop; never on a public server.
+  openUploads: true
+
+# ---------------------------------------------------------------------------
 # Mirror  (BUD-04)
 # ---------------------------------------------------------------------------
 

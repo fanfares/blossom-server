@@ -60,8 +60,11 @@ export async function insertBlob(
         args: [blob.sha256, blob.uploaded],
       },
       {
-        sql: "DELETE FROM blob_deletions WHERE sha256 = ?",
-        args: [blob.sha256],
+        // A takedown block keeps its tombstone, so the prune loop still
+        // removes the bytes even if an upload raced the block.
+        sql: "DELETE FROM blob_deletions WHERE sha256 = ? " +
+          "AND NOT EXISTS (SELECT 1 FROM blob_blocks WHERE sha256 = ?)",
+        args: [blob.sha256, blob.sha256],
       },
     ],
     "write",

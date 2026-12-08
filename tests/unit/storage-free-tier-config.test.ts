@@ -116,11 +116,41 @@ Deno.test("the startup guard refuses quotas without the upload allowlist", () =>
     "neither a listPubkey nor any extraPubkeys",
   );
 
-  // Quotas off: the guard has nothing to protect.
+  // Quotas off and the allowlist off is unlimited storage for any key:
+  // refused unless openUploads is set (local development) or writes are off.
+  const unlimited = ConfigSchema.parse({ paidStorage: { enabled: false } });
+  assertThrows(
+    () => assertDeploymentSafe(unlimited),
+    Error,
+    "any generated key could store unlimited files",
+  );
   assertEquals(
-    deploymentProblems(ConfigSchema.parse({ paidStorage: { enabled: false } })),
+    deploymentProblems(ConfigSchema.parse({
+      paidStorage: { enabled: false },
+      uploadAllowlist: { openUploads: true },
+    })),
     [],
   );
+  assertEquals(
+    deploymentProblems(ConfigSchema.parse({
+      paidStorage: { enabled: false },
+      upload: { enabled: false },
+      mirror: { enabled: false },
+      media: { enabled: false },
+    })),
+    [],
+  );
+});
+
+Deno.test("the local development configs pass the startup guard", async () => {
+  // The paid-storage dev server uses the allowlist like any deployment.
+  const dev = await load("config.3001.yml");
+  assertEquals(dev.uploadAllowlist.enabled, true);
+  assertEquals(deploymentProblems(dev), []);
+  // The plain self-host template opts in to open uploads, visibly.
+  const example = await load("config.example.yml");
+  assertEquals(example.uploadAllowlist.openUploads, true);
+  assertEquals(deploymentProblems(example), []);
 });
 
 Deno.test("config validation refuses treasury forwarding while sales are paused", () => {

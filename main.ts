@@ -14,6 +14,8 @@
 
 import { loadConfig } from "./src/config/loader.ts";
 import { assertDeploymentSafe } from "./src/config/deployment-guard.ts";
+import { setUploadAllowlistSnapshotStore } from "./src/auth/upload-allowlist.ts";
+import { createAllowlistSnapshotStore } from "./src/db/allowlist-snapshot.ts";
 import { type DbConfig, initDb } from "./src/db/client.ts";
 import { maybeMigrateLegacyDb } from "./src/db/legacy-migration.ts";
 import type { IBlobStorage } from "./src/storage/interface.ts";
@@ -50,6 +52,14 @@ if (!dbConfig.url) {
 // Init database
 const db = await initDb(dbConfig);
 console.log("  Database: ready");
+
+// The upload allowlist keeps its last good list in the database, so a wiped
+// curator list is still held back after the container sleeps.
+if (config.uploadAllowlist.enabled && config.uploadAllowlist.listPubkey) {
+  setUploadAllowlistSnapshotStore(
+    createAllowlistSnapshotStore(db, config.uploadAllowlist.listPubkey),
+  );
+}
 
 // Init storage
 let storage: IBlobStorage;

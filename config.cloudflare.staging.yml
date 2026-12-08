@@ -59,6 +59,9 @@ uploadAllowlist:
   # list or relay outage can never lock the operator out.
   extraPubkeys:
     - d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
+    # Staging test key (secret kept by the operator, never in this repo), used
+    # to check uploads after each staging deploy.
+    - 4243c47713f692cac2f1d7e74fffe0511cb292d88f3a8672c81e42fcd8c7c5bc
   refreshSeconds: 300
   staleSeconds: 86400
   timeoutMs: 5000

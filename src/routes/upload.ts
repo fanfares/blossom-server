@@ -387,6 +387,12 @@ export function buildUploadRouter(
     // --- 6. Dedup: if blob already exists, skip the whole write ---
     if (xSha256) {
       const dedupResponse = await withBlobMutationLock(xSha256, async () => {
+        // Checked again under the hash lock: a block may have landed since.
+        if (await isBlobBlocked(db, xSha256)) {
+          await ctx.req.raw.body?.cancel();
+          await releaseReservation();
+          return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+        }
         if (!(await hasBlob(db, xSha256))) return null;
         await ctx.req.raw.body?.cancel();
         const existing = await getBlob(db, xSha256);

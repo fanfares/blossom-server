@@ -27,6 +27,16 @@ import { debug } from "../middleware/debug.ts";
 /** Resolves the current set of allowed pubkeys, or throws. */
 export type AllowlistFetcher = () => Promise<Set<string>>;
 
+/**
+ * Durable copy of the last good list. The container sleeps after ten idle
+ * minutes, so an in-memory copy alone would let a wiped curator list lock
+ * every creator out on the next cold start.
+ */
+export interface AllowlistSnapshotStore {
+  load(): Promise<{ pubkeys: Set<string>; fetchedAtMs: number } | null>;
+  save(pubkeys: Set<string>, fetchedAtMs: number): Promise<void>;
+}
+
 export interface UploadAllowlist {
   /**
    * Throws unless the given pubkey may perform write operations.
@@ -79,6 +89,9 @@ export function isSuspectShrink(
  * @param pool Relay pool used to issue the request.
  * @returns The set of followed pubkeys.
  */
+/** Newest accepted contact-list created_at per curator, for rollback checks. */
+const newestSeenAt = new Map<string, number>();
+
 export async function fetchContactListPubkeys(
   config: UploadAllowlistConfig,
   pool: RelayPool,
@@ -122,6 +135,16 @@ export async function fetchContactListPubkeys(
   if (!newest) {
     throw new Error("no kind:3 contact list found for the configured pubkey");
   }
+  // A relay serving an older signed list must not re-admit a key the curator
+  // has since unfollowed: never go back past the newest list already seen.
+  const listKey = config.listPubkey.toLowerCase();
+  const seen = newestSeenAt.get(listKey) ?? 0;
+  if (newest.created_at < seen) {
+    throw new Error(
+      "relays returned an older contact list than one already seen",
+    );
+  }
+  newestSeenAt.set(listKey, newest.created_at);
 
   const pubkeys = new Set<string>();
   for (const tag of newest.tags) {
@@ -148,10 +171,27 @@ export function createUploadAllowlist(
   config: UploadAllowlistConfig,
   fetcher: AllowlistFetcher,
   now: () => number = Date.now,
+  store?: AllowlistSnapshotStore,
 ): UploadAllowlist {
   const extra = new Set(config.extraPubkeys.map((key) => key.toLowerCase()));
   let cached: CachedList | undefined;
   let inFlight: Promise<Set<string>> | undefined;
+  let snapshotLoaded = false;
+
+  /** On a cold start, seeds the cache from the durable last good list. */
+  async function loadSnapshot(): Promise<void> {
+    if (snapshotLoaded || cached || !store) return;
+    snapshotLoaded = true;
+    try {
+      const snapshot = await store.load();
+      if (snapshot && !cached) {
+        // checkedAtMs 0: still refresh now, but compare against this list.
+        cached = { ...snapshot, checkedAtMs: 0 };
+      }
+    } catch (error) {
+      console.warn("[allowlist] Could not read the saved list", error);
+    }
+  }
 
   /**
    * Returns the allowed set, refreshing it when the cache has aged out.
@@ -163,6 +203,7 @@ export function createUploadAllowlist(
    * @returns The current allowed pubkey set.
    */
   async function resolveList(): Promise<Set<string>> {
+    await loadSnapshot();
     const nowMs = now();
     if (cached && nowMs - cached.checkedAtMs < config.refreshSeconds * 1000) {
       return cached.pubkeys;
@@ -189,6 +230,9 @@ export function createUploadAllowlist(
           }
           cached = { pubkeys, fetchedAtMs: at, checkedAtMs: at };
           debug("[allowlist]", `refreshed: ${pubkeys.size} pubkeys`);
+          store?.save(pubkeys, at).catch((error) =>
+            console.warn("[allowlist] Could not save the list", error)
+          );
           return pubkeys;
         })
         .finally(() => {
@@ -250,6 +294,20 @@ export function createUploadAllowlist(
 
 let singleton: UploadAllowlist | undefined;
 let singletonPool: RelayPool | undefined;
+let snapshotStore: AllowlistSnapshotStore | undefined;
+
+/**
+ * Gives the shared enforcer a durable store for the last good list. Called
+ * once by main.ts after the database is ready.
+ *
+ * @param store Where the last good list is kept, or undefined for memory only.
+ */
+export function setUploadAllowlistSnapshotStore(
+  store: AllowlistSnapshotStore | undefined,
+): void {
+  snapshotStore = store;
+  singleton = undefined;
+}
 
 /**
  * Enforces the allowlist for a write request, lazily building the shared
@@ -274,6 +332,8 @@ export async function assertUploadAllowed(
     singleton = createUploadAllowlist(
       allowlistConfig,
       () => fetchContactListPubkeys(allowlistConfig, singletonPool!),
+      Date.now,
+      snapshotStore,
     );
   }
 

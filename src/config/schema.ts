@@ -148,6 +148,13 @@ const UploadAllowlistSchema = z.object({
     .describe(
       "Always-allowed hex pubkeys, independent of the contact list. Keep at least one operator key here so a relay or list problem cannot lock everyone out.",
     ),
+  openUploads: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Explicit opt-in to run with the allowlist off, so any signed key may write. " +
+        "Startup refuses writes with the allowlist off unless this is true (local development only).",
+    ),
   refreshSeconds: z
     .number()
     .int()

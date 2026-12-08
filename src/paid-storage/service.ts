@@ -806,6 +806,16 @@ export class PaidStorageService {
           this.treasuryDestination,
         );
       }
+      if (!this.treasuryDestination) {
+        // An invoice opened before sales were paused (or on a server with
+        // forwarding off) was paid: the buyer gets the space, but no
+        // forwarding row exists, so the sats stay with the mint quote until
+        // an operator moves them by hand.
+        console.error(
+          `[treasury] ALERT: credited purchase ${purchase.id} (${purchase.amountSats} sats) with treasury forwarding off. ` +
+            "The sats were not forwarded; settle them by hand.",
+        );
+      }
       this.forwardTreasuryPurchase(purchase.id).catch((error) => {
         console.error(
           `[treasury] Immediate forwarding failed for ${purchase.id}:`,

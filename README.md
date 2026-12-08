@@ -416,12 +416,23 @@ storage:
   owner's go: `purchasesEnabled: true` plus the treasury with its address.
 - **Allowlist first.** With quotas on, the upload allowlist must be on too;
   otherwise every generated key is another free 500 MB. `main.ts` refuses to
-  start without it, and there is no override.
+  start without it, and there is no override. With quotas off, uploads with the
+  allowlist off need `uploadAllowlist.openUploads: true`, which is for local
+  development only. The last good curator list is saved in the database
+  (`upload_allowlist_snapshots`), so a wiped or collapsed follow list is held
+  back for a day even after the container sleeps; the log shows an
+  `[allowlist] ALERT` line when that happens. The curator account's follow list
+  is load-bearing: anyone it unfollows loses upload access.
 
 ## Takedowns
 
-Reports arrive at `PUT /report` and are stored in the `reports` table. When a
-file must go (NCII under the TAKE IT DOWN Act, abuse, a court order):
+Reports arrive at `PUT /report` and are stored in the `reports` table. Only
+reports about files this server holds are kept (others get 404), and one key may
+file 20 reports an hour (500 an hour across all keys). Every stored report
+writes a `[report] NEW REPORT` line to the container log; the dashboard is off
+in production, so that log line (or a query of `reports`) is where a report is
+first seen. The TAKE IT DOWN clock (48 hours) starts when the report arrives.
+When a file must go (NCII under the TAKE IT DOWN Act, abuse, a court order):
 
 1. **Block it.** With the dashboard on, use the report's "delete blob" action or
    `POST /admin/api/blobs/<sha256>/block`. Without it (production), run
@@ -429,11 +440,14 @@ file must go (NCII under the TAKE IT DOWN Act, abuse, a court order):
    with the server's database environment. A block hides the blob at once on
    both read paths, refuses every later upload of the same bytes (an ordinary
    delete would not: the same file uploaded again comes back at the same URL),
-   and the prune loop removes the stored bytes within a minute.
-2. **Purge the edge cache.** Blob responses are cached for a year. Purge
-   `https://<host>/<sha256>` and every extension it was served with (for example
-   `.jpg`, `.mp4`) in Cloudflare (Caching, Purge by URL), or through the API's
-   `purge_cache` with `files`.
+   and the prune loop removes the stored bytes within a minute. If the server
+   has no metadata row for the hash (a legacy object), the script says so: run
+   it again with `--ext=<extension>` (for example `--ext=jpg`) so the stored
+   copy is deleted too; without it the file is hidden but its bytes stay.
+2. **Purge the edge cache.** Blob responses are cached for a year. The script
+   prints the URLs to purge; purge those and any other extension the file was
+   shared with (for example `.jpg`, `.mp4`) in Cloudflare (Caching, Purge by
+   URL), or through the API's `purge_cache` with `files`.
 3. **Record it**: the date, the report, who decided, and when the purge ran.
 
 ## Authentication (BUD-11)

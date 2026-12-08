@@ -11,6 +11,8 @@
  *   - Enabled without a listPubkey fails closed rather than allowing writes
  *   - Contact-list parsing takes p tags from the newest event; a valid empty list revokes members
  *   - An empty or collapsed refresh keeps the last good list until it is staleSeconds old
+ *   - The last good list is saved, and a cold start compares against the saved copy
+ *   - A relay serving an older contact list than one already seen is refused
  * @dependencies none; fetcher and clock are injected
  * @type unit | deno
  */
@@ -42,6 +44,7 @@ function makeConfig(
     listPubkey: "curator",
     relays: ["wss://relay.example"],
     extraPubkeys: [],
+    openUploads: false,
     refreshSeconds: 300,
     staleSeconds: 86_400,
     timeoutMs: 5_000,
@@ -368,4 +371,79 @@ Deno.test("a normal shrink (a few unfollows) applies at once", async () => {
     thrown = error;
   }
   assertStatus(thrown, 403);
+});
+
+Deno.test("a cold start compares a wiped list against the saved last good list", async () => {
+  const good = keys(290);
+  const goodKey = [...good][0];
+  let saved: { pubkeys: Set<string>; fetchedAtMs: number } | null = null;
+  const store = {
+    load: () => Promise.resolve(saved),
+    save: (pubkeys: Set<string>, fetchedAtMs: number) => {
+      saved = { pubkeys, fetchedAtMs };
+      return Promise.resolve();
+    },
+  };
+  let clock = 1_000_000;
+  // First container: a good fetch is saved.
+  const warm = createUploadAllowlist(
+    makeConfig(),
+    () => Promise.resolve(good),
+    () => clock,
+    store,
+  );
+  await warm.assertAllowed(goodKey);
+  await new Promise((r) => setTimeout(r, 0));
+  assertEquals(saved!.pubkeys.size, 290);
+
+  // The container sleeps; the curator list is wiped; a new one wakes up.
+  clock += 600_000;
+  const originalError = console.error;
+  const errors: unknown[] = [];
+  console.error = (...args: unknown[]) => errors.push(args);
+  try {
+    const cold = createUploadAllowlist(
+      makeConfig(),
+      () => Promise.resolve(new Set<string>()),
+      () => clock,
+      store,
+    );
+    await cold.assertAllowed(goodKey);
+    assertEquals(errors.length, 1, "the shrink is logged loudly");
+  } finally {
+    console.error = originalError;
+  }
+  assertEquals(saved!.pubkeys.size, 290, "the wiped list is not saved");
+});
+
+Deno.test("an older contact list than one already seen is refused", async () => {
+  const { finalizeEvent, generateSecretKey } = await import("nostr-tools/pure");
+  const { from } = await import("rxjs");
+  const secret = generateSecretKey();
+  const now = Math.floor(Date.now() / 1000);
+  const older = finalizeEvent({
+    kind: 3,
+    created_at: now - 100,
+    content: "",
+    tags: [["p", ALICE], ["p", BOB]],
+  }, secret);
+  const newer = finalizeEvent({
+    kind: 3,
+    created_at: now,
+    content: "",
+    tags: [["p", ALICE]],
+  }, secret);
+  const pool = (events: unknown[]) =>
+    ({ request: () => from(events) }) as unknown as Parameters<
+      typeof fetchContactListPubkeys
+    >[1];
+  const config = makeConfig({ listPubkey: older.pubkey });
+  assertEquals([...(await fetchContactListPubkeys(config, pool([newer])))], [
+    ALICE,
+  ]);
+  // A relay that only has the old list (BOB still followed) is not believed.
+  await assertRejects(() => fetchContactListPubkeys(config, pool([older])));
+  assertEquals([...(await fetchContactListPubkeys(config, pool([newer])))], [
+    ALICE,
+  ]);
 });

@@ -20,6 +20,12 @@ upload:
   enabled: true
   requireAuth: true
 
+# Storage quotas need an allowlist, even locally (the server refuses to start
+# otherwise). Put your own test key(s) here before running.
+uploadAllowlist:
+  enabled: true
+  extraPubkeys: []
+
 list:
   enabled: true
   requireAuth: true
