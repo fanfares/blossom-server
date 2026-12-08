@@ -3,6 +3,7 @@
  * Called once at startup with a fully-loaded config.
  */
 
+import { BUILD_REVISION } from "./build-info.ts";
 import { Hono } from "@hono/hono";
 import { serveStatic } from "@hono/hono/deno";
 import type { Client } from "@libsql/client";
@@ -17,11 +18,19 @@ import { requestLogger } from "./middleware/logger.ts";
 
 import { buildBlossomRouter } from "./routes/blossom-router.ts";
 import { buildLandingRouter } from "./routes/landing.tsx";
+import type { LightningQuoteProvider } from "./payments/cashu.ts";
+import type { TreasuryForwarder } from "./payments/treasury.ts";
+import type { PaidStorageService } from "./paid-storage/service.ts";
 
 export async function buildApp(
   db: Client,
   storage: IBlobStorage,
   config: Config,
+  services: {
+    paymentProvider?: LightningQuoteProvider;
+    treasuryForwarder?: TreasuryForwarder;
+    paidStorageService?: PaidStorageService;
+  } = {},
 ): Promise<Hono<{ Variables: BlossomVariables }>> {
   const app = new Hono<{ Variables: BlossomVariables }>();
 
@@ -29,6 +38,11 @@ export async function buildApp(
   // HTTPException (e.g. basicAuth's WWW-Authenticate header). Blossom-specific
   // X-Reason formatting is handled by the Blossom sub-app's own onError.
   app.onError(onError);
+
+  app.use("*", async (c, next) => {
+    c.header("X-Blossom-Revision", BUILD_REVISION);
+    await next();
+  });
 
   // Request/response logging
   app.use("*", requestLogger);
@@ -60,7 +74,10 @@ export async function buildApp(
 
   // Blossom protocol routes (BUDs 01/02/04/05/06/09) — collected in a single
   // sub-app with its own BUD-01-compliant onError (text/plain + X-Reason).
-  app.route("/", buildBlossomRouter(db, storage, config));
+  app.route(
+    "/",
+    buildBlossomRouter(db, storage, config, services),
+  );
 
   return app;
 }

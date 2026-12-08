@@ -20,6 +20,11 @@ import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { Config } from "../config/schema.ts";
 import { mimeToExt, resolveServedType } from "../utils/mime.ts";
+import { isBlobDeleted } from "../storage/deletion.ts";
+import { parseRange } from "../utils/range.ts";
+
+// Re-exported so existing callers and tests keep importing it from here.
+export { parseRange };
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
@@ -61,6 +66,9 @@ export function buildBlobsRouter(
     if (!SHA256_RE.test(hash)) {
       return next();
     }
+    if (await isBlobDeleted(db, hash)) {
+      return errorResponse(ctx, 404, "Blob not found");
+    }
 
     // Optional auth enforcement for private blobs (config-gated, not implemented in v1)
     // BUD-11: servers MAY require auth for GET — we make it configurable
@@ -74,9 +82,12 @@ export function buildBlobsRouter(
     const candidateExts = blob
       ? [mimeToExt(blob.type), requestedExt, ""]
       : [requestedExt, ""];
-    const dedupedExts = [...new Set(candidateExts.filter((e) => e !== undefined))];
+    const dedupedExts = [
+      ...new Set(candidateExts.filter((e) => e !== undefined)),
+    ];
     const ext = await resolveStorageExt(storage, hash, dedupedExts);
-    if (!ext) {
+    // An empty extension is a valid storage key for application/octet-stream.
+    if (ext === null) {
       return errorResponse(ctx, 404, "Blob not found in storage");
     }
 
@@ -89,7 +100,7 @@ export function buildBlobsRouter(
     }
 
     const resolvedSize = blob?.size ?? await storage.size(hash, ext);
-    const mimeType = blob?.type ?? (ext ? contentType(ext) ?? null : null) ??
+    const mimeType = blob?.type ?? (ext ? contentType(ext) : undefined) ??
       "application/octet-stream";
     // Strict parse + allowlist: only a single, well-formed media type that is
     // safe to render (raster image, audio, video, plain text, octet-stream)
@@ -182,32 +193,6 @@ export function buildBlobsRouter(
   });
 
   return app;
-}
-
-/** Parse a Range: bytes=start-end header. Returns null for unsatisfiable ranges. */
-export function parseRange(
-  header: string,
-  totalSize: number,
-): { start: number; end: number } | null {
-  const match = header.match(/^bytes=(\d*)-(\d*)$/);
-  if (!match) return null;
-
-  let start = match[1] ? parseInt(match[1], 10) : NaN;
-  let end = match[2] ? parseInt(match[2], 10) : NaN;
-
-  if (isNaN(start) && isNaN(end)) return null;
-
-  if (isNaN(start)) {
-    // Suffix range: bytes=-500 → last 500 bytes
-    start = totalSize - end;
-    end = totalSize - 1;
-  } else if (isNaN(end)) {
-    // Open range: bytes=500- → from byte 500 to end
-    end = totalSize - 1;
-  }
-
-  if (start < 0 || end >= totalSize || start > end) return null;
-  return { start, end };
 }
 
 /**

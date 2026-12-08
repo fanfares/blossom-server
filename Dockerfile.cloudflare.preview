@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+# Branch preview image: the staging image with config.cloudflare.preview.yml
+# (SQLite and blobs on the container disk).
+
+FROM denoland/deno:debian@sha256:2014dc167ece617ef7e7ba40631ac2234c59e75ce693e7cc2dc2602b3c87859d
+
+WORKDIR /app
+
+# No ffmpeg: media is disabled in config.cloudflare.preview.yml, and the
+# smaller image uploads reliably to the Cloudflare registry.
+
+COPY deno.json deno.lock ./
+COPY main.ts ./
+COPY config.cloudflare.preview.yml ./
+RUN mkdir -p /app/data/blobs
+COPY scripts/ ./scripts/
+COPY public/ ./public/
+COPY src/ ./src/
+
+RUN deno cache main.ts && deno task build
+
+EXPOSE 3000
+
+ENTRYPOINT ["deno", "task", "start", "config.cloudflare.preview.yml"]

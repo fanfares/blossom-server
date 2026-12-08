@@ -69,6 +69,33 @@ jobs:
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          # Keep equal to DENO_VERSION of the image pinned in Dockerfile.cloudflare*.
+          deno-version: "2.9.6"
+
+      - name: Check release candidate
+        run: |
+          deno install --frozen
+          deno fmt --check
+          deno lint
+          deno check main.ts
+          deno test --allow-net --allow-read --allow-write --allow-env --allow-ffi --allow-sys tests/unit/ tests/e2e/
+          deno task build
+
+      - name: Embed source revision in Worker and container
+        env:
+          RELEASE_REVISION: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          revision = os.environ["RELEASE_REVISION"]
+          if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+              raise SystemExit("Invalid release revision")
+          Path("src/build-info.ts").write_text('export const BUILD_REVISION = "' + revision + '";\n')
+          PY
+
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
@@ -92,13 +119,19 @@ jobs:
       - name: Verify the live hostname
         run: |
           host="${{ steps.cfg.outputs.host }}"
-          for i in $(seq 1 12); do
+          # A rollout keeps the old container answering for a while, so wait for
+          # a 200 AND this commit from both the container and the Worker.
+          for i in $(seq 1 30); do
             code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "https://$host/" || true)
-            echo "attempt $i: GET / -> $code"
-            [ "$code" = "200" ] && break
+            revision=$(curl -sI --max-time 30 "https://$host/" | tr -d '\r' | awk 'tolower($1) == "x-blossom-revision:" {print $2}' || true)
+            worker_revision=$(curl -fsS --max-time 30 "https://$host/__meta/stats" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("deployProbe", ""))' || true)
+            echo "attempt $i: GET / -> $code, container $revision, worker $worker_revision"
+            [ "$code" = "200" ] && [ "$revision" = "${{ github.sha }}" ] && [ "$worker_revision" = "${{ github.sha }}" ] && break
             sleep 10
           done
           [ "$code" = "200" ] || { echo "::error::$host did not come up (last status $code)"; exit 1; }
+          [ "$revision" = "${{ github.sha }}" ] || { echo "::error::served container revision $revision differs from ${{ github.sha }}"; exit 1; }
+          [ "$worker_revision" = "${{ github.sha }}" ] || { echo "::error::served Worker revision $worker_revision differs from ${{ github.sha }}"; exit 1; }
           # The paid-storage check applies only to code that ships the
           # paid-storage routes. master (production) does not have them until
           # the Turso cutover, so there /storage/account is a 404 by design.

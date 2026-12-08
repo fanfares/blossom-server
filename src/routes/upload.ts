@@ -40,6 +40,18 @@ import type { Config } from "../config/schema.ts";
 import { mimeToExt, normalizeIncomingMime } from "../utils/mime.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { getFileRule } from "../prune/rules.ts";
+import {
+  releaseStorageReservation,
+  reserveStorageQuota,
+} from "../db/paid-storage.ts";
+import type { PaidStorageService } from "../paid-storage/service.ts";
+import { PaymentThrottledError } from "../payments/operation-lock.ts";
+import {
+  startStorageReservationLease,
+  type StorageReservationLease,
+} from "../paid-storage/reservation.ts";
+import { withBlobMutationLock } from "../utils/blob-mutation-lock.ts";
+import { BLOCKED_UPLOAD_MESSAGE, isBlobBlocked } from "../storage/deletion.ts";
 
 /** BUD-02 Blob Descriptor */
 interface BlobDescriptor {
@@ -54,6 +66,7 @@ export function buildUploadRouter(
   db: Client,
   storage: IBlobStorage,
   config: Config,
+  paidStorage: PaidStorageService,
 ): Hono<{ Variables: BlossomVariables }> {
   const app = new Hono<{ Variables: BlossomVariables }>();
 
@@ -69,12 +82,13 @@ export function buildUploadRouter(
       return errorResponse(ctx, 403, "Uploads are disabled on this server");
     }
 
-    if (config.upload.requireAuth) {
+    let preflightAuth = ctx.get("auth");
+    if (config.upload.requireAuth || paidStorage.enabled) {
       try {
-        const auth = requireAuth(ctx, "upload");
+        preflightAuth = requireAuth(ctx, "upload");
         // Reject unauthorized pubkeys during the BUD-06 preflight too, so the
         // client learns before streaming any bytes.
-        await assertUploadAllowed(config, auth.pubkey);
+        await assertUploadAllowed(config, preflightAuth.pubkey);
       } catch (err) {
         if (err instanceof HTTPException) {
           return errorResponse(ctx, err.status as 401 | 403 | 503, err.message);
@@ -110,7 +124,7 @@ export function buildUploadRouter(
     // --- Storage rule check (preflight) ---
     // storage.rules is the upload gate. auth may not be populated for HEAD
     // (auth is optional in preflight), so pass pubkey only when available.
-    const preflightPubkey = ctx.get("auth")?.pubkey;
+    const preflightPubkey = preflightAuth?.pubkey;
     const rule = getFileRule(
       { mimeType: xContentType, pubkey: preflightPubkey },
       config.storage.rules,
@@ -129,6 +143,30 @@ export function buildUploadRouter(
         415,
         `Server does not accept ${xContentType} blobs`,
       );
+    }
+
+    // A taken-down file stays down: refuse before any quota or invoice work.
+    if (xSha256 && (await isBlobBlocked(db, xSha256.toLowerCase()))) {
+      return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+    }
+
+    if (paidStorage.enabled && preflightPubkey) {
+      let requiredBytes = size;
+      if (xSha256 && (await hasBlob(db, xSha256))) {
+        const existing = await getBlob(db, xSha256);
+        requiredBytes =
+          existing && !(await isOwner(db, xSha256, preflightPubkey))
+            ? existing.size
+            : 0;
+      }
+      const paymentResponse = await getQuotaPaymentResponse(
+        ctx,
+        paidStorage,
+        preflightPubkey,
+        requiredBytes,
+        config,
+      );
+      if (paymentResponse) return paymentResponse;
     }
 
     // Check pool availability
@@ -159,7 +197,7 @@ export function buildUploadRouter(
 
     // --- 1. Auth ---
     let auth: ReturnType<typeof requireAuth> | undefined;
-    if (config.upload.requireAuth) {
+    if (config.upload.requireAuth || paidStorage.enabled) {
       try {
         auth = requireAuth(ctx, "upload");
         await assertUploadAllowed(config, auth.pubkey);
@@ -249,9 +287,9 @@ export function buildUploadRouter(
       return errorResponse(ctx, 400, "Invalid X-SHA-256 header format");
     }
 
-    // BUD-11: if the client provided X-SHA-256 and auth has x tags, we can
-    // validate upfront. If X-SHA-256 is absent, defer the x-tag check until
-    // after the worker resolves the actual hash (step 9).
+    // BUD-11: the token must carry an x tag for this blob. With X-SHA-256 we
+    // validate upfront; without it, defer the check until the worker resolves
+    // the actual hash (step 9b).
     if (auth && xSha256) {
       try {
         requireXTag(auth, xSha256);
@@ -266,21 +304,110 @@ export function buildUploadRouter(
       }
     }
 
+    // A taken-down file stays down (checked again after hashing when the
+    // client did not announce the hash).
+    if (xSha256 && (await isBlobBlocked(db, xSha256))) {
+      await ctx.req.raw.body?.cancel();
+      debug(debugPrefix, `rejected: blocked hash ${xSha256.slice(0, 8)}`);
+      return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+    }
+
     // Derive file extension from MIME type — used for on-disk filename and URL
     const ext = mimeToExt(mimeType);
 
+    let reservationId: string | null = null;
+    let reservationLease: StorageReservationLease | null = null;
+    const releaseReservation = async () => {
+      reservationLease?.stop();
+      reservationLease = null;
+      if (reservationId) {
+        await releaseStorageReservation(db, reservationId);
+        reservationId = null;
+      }
+    };
+    if (paidStorage.enabled && auth) {
+      let requiredBytes = contentLength;
+      if (xSha256 && (await hasBlob(db, xSha256))) {
+        const existing = await getBlob(db, xSha256);
+        requiredBytes = existing && !(await isOwner(db, xSha256, auth.pubkey))
+          ? existing.size
+          : 0;
+      }
+
+      if (requiredBytes > 0) {
+        const pubkey = auth.pubkey;
+        const reserve = () => {
+          const now = Math.floor(Date.now() / 1000);
+          return reserveStorageQuota(db, {
+            id: reqId,
+            pubkey,
+            sizeBytes: requiredBytes,
+            now,
+            expiresAt: now + config.paidStorage.reservationTtlSeconds,
+            freeBytes: config.paidStorage.freeQuotaBytes,
+          });
+        };
+        let reserved = await reserve();
+        if (!reserved) {
+          // BUD-07: a client that paid the X-Lightning invoice retries the
+          // same request. The mint is the authority on payment, so settle any
+          // of this buyer's pending invoices first and try once more, rather
+          // than refusing an upload the buyer has already paid for.
+          await settlePendingPurchases(paidStorage, pubkey);
+          reserved = await reserve();
+        }
+        if (!reserved) {
+          await ctx.req.raw.body?.cancel();
+          const paymentResponse = await getQuotaPaymentResponse(
+            ctx,
+            paidStorage,
+            auth.pubkey,
+            requiredBytes,
+            config,
+            { alreadySettled: true },
+          );
+          if (paymentResponse) return paymentResponse;
+          return errorResponse(
+            ctx,
+            409,
+            "Storage quota changed; retry the upload",
+          );
+        }
+        reservationId = reqId;
+        reservationLease = startStorageReservationLease(db, {
+          id: reqId,
+          pubkey: auth.pubkey,
+          sizeBytes: requiredBytes,
+          ttlSeconds: config.paidStorage.reservationTtlSeconds,
+          freeBytes: config.paidStorage.freeQuotaBytes,
+        });
+      }
+    }
+
     // --- 6. Dedup: if blob already exists, skip the whole write ---
-    if (xSha256 && (await hasBlob(db, xSha256))) {
-      await ctx.req.raw.body?.cancel();
-      const existing = await getBlob(db, xSha256);
-      if (existing) {
+    if (xSha256) {
+      const dedupResponse = await withBlobMutationLock(xSha256, async () => {
+        // Checked again under the hash lock: a block may have landed since.
+        if (await isBlobBlocked(db, xSha256)) {
+          await ctx.req.raw.body?.cancel();
+          await releaseReservation();
+          return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+        }
+        if (!(await hasBlob(db, xSha256))) return null;
+        await ctx.req.raw.body?.cancel();
+        const existing = await getBlob(db, xSha256);
+        if (!existing) return null;
         debug(
           debugPrefix,
           `dedup hit — returning existing blob ${xSha256.slice(0, 8)}`,
         );
         // Register this pubkey as an owner if they aren't already
-        if (auth && !(await isOwner(db, xSha256, auth.pubkey))) {
-          await insertBlob(db, existing, auth.pubkey);
+        try {
+          if (auth && !(await isOwner(db, xSha256, auth.pubkey))) {
+            await insertBlob(db, existing, auth.pubkey);
+          }
+        } finally {
+          await releaseReservation();
         }
         const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
         return ctx.json(
@@ -292,12 +419,14 @@ export function buildUploadRouter(
             uploaded: existing.uploaded,
           } satisfies BlobDescriptor,
         );
-      }
+      });
+      if (dedupResponse) return dedupResponse;
     }
 
     // --- 7. Acquire worker (503 if pool full — no queue) ---
     const body = ctx.req.raw.body;
     if (!body) {
+      await releaseReservation();
       debug(debugPrefix, "rejected: empty request body");
       return errorResponse(ctx, 400, "Request body is empty");
     }
@@ -305,6 +434,7 @@ export function buildUploadRouter(
     const pool = getPool();
     if (pool.available === 0) {
       await body.cancel();
+      await releaseReservation();
       debug(debugPrefix, "rejected: all upload workers busy");
       return errorResponse(
         ctx,
@@ -318,7 +448,13 @@ export function buildUploadRouter(
     // is inside the blobs dir (.tmp/). For S3 storage this is in the configured
     // s3.tmpDir. The worker writes directly to session.tmpPath — zero bytes
     // reach S3 until commitWrite() is called after hash verification.
-    const session = await storage.beginWrite(contentLength);
+    let session: Awaited<ReturnType<IBlobStorage["beginWrite"]>>;
+    try {
+      session = await storage.beginWrite(contentLength);
+    } catch (err) {
+      await releaseReservation();
+      throw err;
+    }
 
     debug(
       debugPrefix,
@@ -332,12 +468,14 @@ export function buildUploadRouter(
       session.tmpPath,
       contentLength,
       xSha256,
+      config.upload.maxSize,
     );
     if (!jobPromise) {
       // Race condition: another request claimed the last worker between
       // pool.available check and dispatch(). Rare but safe to handle.
       await body.cancel().catch(() => {});
       await storage.abortWrite(session).catch(() => {});
+      await releaseReservation();
       debug(
         debugPrefix,
         "rejected: worker race — all workers claimed before dispatch",
@@ -365,6 +503,7 @@ export function buildUploadRouter(
     } catch (err) {
       // Worker already deleted session.tmpPath on failure — abortWrite is a no-op.
       await storage.abortWrite(session).catch(() => {});
+      await releaseReservation();
       const msg = err instanceof Error ? err.message : "Upload failed";
       debug(debugPrefix, `worker error — ${msg}`);
       if (err instanceof WorkerJobError && err.errorType === "HASH_MISMATCH") {
@@ -380,6 +519,7 @@ export function buildUploadRouter(
         requireXTag(auth, hash);
       } catch (err) {
         await storage.abortWrite(session).catch(() => {});
+        await releaseReservation();
         const msg = err instanceof HTTPException ? err.message : String(err);
         debug(debugPrefix, `rejected: deferred x-tag check failed — ${msg}`);
         if (err instanceof HTTPException) {
@@ -389,39 +529,6 @@ export function buildUploadRouter(
       }
     }
 
-    // --- 10. Commit: move verified tmp file to final storage location ---
-    // For local storage: atomic Deno.rename() to <hash>.<ext>.
-    // For S3 storage: stream the verified local tmp file to S3, then delete it.
-    // commitWrite() handles dedup internally (no-op if blob already exists).
-    debug(debugPrefix, `commitWrite start hash=${hash} ext=${ext}`);
-    const t0 = Date.now();
-    try {
-      await storage.commitWrite(session, hash, ext);
-      const t1 = Date.now();
-      debug(debugPrefix, `commitWrite complete elapsed=${t1 - t0}ms`);
-    } catch (err) {
-      await storage.abortWrite(session).catch(() => {});
-      throw err;
-    }
-
-    // --- 10b. Verify the committed blob is actually retrievable ---
-    // A successful upload response is a promise that the blob can be fetched.
-    // If storage cannot see the object we just committed, fail the upload
-    // loudly instead of returning a descriptor URL that will 404 (the failure
-    // mode that silently discarded application/octet-stream uploads on R2).
-    if (!(await storage.has(hash, ext))) {
-      debug(
-        debugPrefix,
-        `post-commit verification FAILED — blob not visible in storage hash=${hash} ext=${ext}`,
-      );
-      return errorResponse(
-        ctx,
-        500,
-        "Upload failed: blob did not persist to storage",
-      );
-    }
-
-    // --- 11. Insert metadata ---
     const now = Math.floor(Date.now() / 1000);
     const blobRecord = {
       sha256: hash,
@@ -429,15 +536,71 @@ export function buildUploadRouter(
       type: mimeType !== "application/octet-stream" ? mimeType : null,
       uploaded: now,
     };
-    debug(debugPrefix, `insertBlob start hash=${hash}`);
-    const t2 = Date.now();
-    await insertBlob(
-      db,
-      blobRecord,
-      auth?.pubkey ?? "anonymous",
-    );
-    const t3 = Date.now();
-    debug(debugPrefix, `insertBlob complete elapsed=${t3 - t2}ms`);
+    const persistenceError = await withBlobMutationLock(hash, async () => {
+      // Under the hash lock, so a block landing mid-upload still wins.
+      if (await isBlobBlocked(db, hash)) {
+        await storage.abortWrite(session).catch(() => {});
+        await releaseReservation();
+        return errorResponse(ctx, 403, BLOCKED_UPLOAD_MESSAGE);
+      }
+      // Re-check the authoritative quota after waiting for any same-hash prune.
+      if (reservationLease && !(await reservationLease.verify(size))) {
+        await storage.abortWrite(session).catch(() => {});
+        await releaseReservation();
+        return errorResponse(
+          ctx,
+          409,
+          "Storage reservation expired or quota changed; retry the upload",
+        );
+      }
+
+      // --- 10. Commit: move verified tmp file to final storage location ---
+      // For local storage: atomic Deno.rename() to <hash>.<ext>.
+      // For S3 storage: stream the verified local tmp file to S3, then delete it.
+      // commitWrite() handles dedup internally (no-op if blob already exists).
+      debug(debugPrefix, `commitWrite start hash=${hash} ext=${ext}`);
+      const t0 = Date.now();
+      try {
+        await storage.commitWrite(session, hash, ext);
+        const t1 = Date.now();
+        debug(debugPrefix, `commitWrite complete elapsed=${t1 - t0}ms`);
+      } catch (err) {
+        await storage.abortWrite(session).catch(() => {});
+        await releaseReservation();
+        throw err;
+      }
+
+      // --- 10b. Verify the committed blob is actually retrievable ---
+      // A successful upload response is a promise that the blob can be fetched.
+      // If storage cannot see the object we just committed, fail the upload
+      // loudly instead of returning a descriptor URL that will 404 (the failure
+      // mode that silently discarded application/octet-stream uploads on R2).
+      if (!(await storage.has(hash, ext))) {
+        await releaseReservation();
+        debug(
+          debugPrefix,
+          `post-commit verification FAILED — blob not visible in storage hash=${hash} ext=${ext}`,
+        );
+        return errorResponse(
+          ctx,
+          500,
+          "Upload failed: blob did not persist to storage",
+        );
+      }
+
+      // --- 11. Insert metadata before releasing the same-hash lock. ---
+      debug(debugPrefix, `insertBlob start hash=${hash}`);
+      const t2 = Date.now();
+      try {
+        await insertBlob(db, blobRecord, auth?.pubkey ?? "anonymous");
+      } finally {
+        await releaseReservation();
+      }
+      const t3 = Date.now();
+      debug(debugPrefix, `insertBlob complete elapsed=${t3 - t2}ms`);
+      return null;
+    });
+    if (persistenceError) return persistenceError;
 
     // --- 12. Return BlobDescriptor ---
     debug(
@@ -460,4 +623,144 @@ export function buildUploadRouter(
   });
 
   return app;
+}
+
+async function getQuotaPaymentResponse(
+  ctx: Parameters<typeof errorResponse>[0],
+  paidStorage: PaidStorageService,
+  pubkey: string,
+  requiredBytes: number,
+  config: Config,
+  options: { alreadySettled?: boolean } = {},
+): Promise<Response | null> {
+  if (requiredBytes <= 0) return null;
+  // Credit invoices the buyer already paid before sizing a new one, so a paid
+  // purchase is never answered with a second invoice for the same bytes.
+  if (!options.alreadySettled) {
+    await settlePendingPurchases(paidStorage, pubkey);
+  }
+
+  // Sales paused: enforce the quota with a plain refusal. Never size, create
+  // or return an invoice (no X-Lightning), so nothing can be paid.
+  if (!paidStorage.purchasesEnabled) {
+    const quota = await paidStorage.getQuota(pubkey);
+    const free = quota.quotaBytes - quota.usedBytes - quota.reservedBytes;
+    if (requiredBytes <= free) return null;
+    const reason = quotaFullReason(quota, free);
+    return ctx.body(reason, 413, {
+      "Content-Type": "text/plain",
+      "X-Reason": reason,
+    });
+  }
+
+  try {
+    // Two passes at most: the first may find (and credit) an invoice that was
+    // already paid or expire one that lapsed. Either way the next challenge
+    // must be a fresh, payable invoice sized from the updated quota, never the
+    // spent or dead one.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const quota = await paidStorage.getQuota(pubkey);
+      // availableBytes is clamped at zero, so it hides how far a user is
+      // already over quota (for example legacy files stored before paid
+      // storage). Charge for the real gap, or a paid invoice would still leave
+      // the upload refused.
+      const shortfall = requiredBytes -
+        (quota.quotaBytes - quota.usedBytes - quota.reservedBytes);
+      if (shortfall <= 0) return null;
+
+      const checkout = await paidStorage.purchaseForShortfall(
+        pubkey,
+        shortfall,
+      );
+      if (!checkout) {
+        return errorResponse(
+          ctx,
+          507,
+          "Upload exceeds the maximum purchasable storage quota",
+        );
+      }
+
+      const purchase =
+        await paidStorage.refreshPurchase(checkout.purchase.id, pubkey) ??
+          checkout.purchase;
+      if (purchase.state !== "pending") continue;
+
+      const reason = purchase.purchaseType === "upgrade"
+        ? `Storage payment required: upgrade to the ${checkout.units} GB package`
+        : paidStorage.plan.packages.length > 0
+        ? `Storage payment required: ${checkout.units} GB package`
+        : `Storage payment required: ${checkout.units} unit${
+          checkout.units === 1 ? "" : "s"
+        }`;
+      const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
+      return ctx.body(reason, 402, {
+        "Content-Type": "text/plain",
+        "X-Reason": reason,
+        "X-Lightning": purchase.invoice,
+        "X-Storage-Payment-Id": purchase.id,
+        "X-Storage-Purchase-Url": `${baseUrl}/storage/purchases/${purchase.id}`,
+      });
+    }
+    const quota = await paidStorage.getQuota(pubkey);
+    if (
+      quota.quotaBytes - quota.usedBytes - quota.reservedBytes >= requiredBytes
+    ) {
+      return null;
+    }
+    return errorResponse(
+      ctx,
+      503,
+      "Storage checkout is settling; retry shortly",
+    );
+  } catch (err) {
+    // 429 is only for refusals that clear by themselves: clients retry it.
+    if (err instanceof PaymentThrottledError) {
+      return errorResponse(ctx, 429, err.message);
+    }
+    if (err instanceof RangeError) {
+      return errorResponse(ctx, 409, err.message);
+    }
+    console.error("Failed to create storage payment challenge:", err);
+    return errorResponse(ctx, 502, "Lightning invoice provider unavailable");
+  }
+}
+
+/** "500 MB" for whole mebibytes (the size the app calls 500 MB), else bytes. */
+function formatQuotaSize(bytes: number): string {
+  const mib = 1024 * 1024;
+  if (bytes >= mib && bytes % mib === 0) return `${bytes / mib} MB`;
+  return `${bytes} bytes`;
+}
+
+/**
+ * Plain words for an over-quota refusal while storage sales are paused.
+ * "Full" when nothing is left; otherwise the file is simply too big for what
+ * remains.
+ */
+export function quotaFullReason(
+  quota: { freeBytes: number; paidBytes: number },
+  remainingBytes: number,
+): string {
+  const where = quota.paidBytes > 0
+    ? "Your storage on this server"
+    : `Your free ${formatQuotaSize(quota.freeBytes)} on this server`;
+  return remainingBytes <= 0
+    ? `${where} is full`
+    : `This file does not fit in what is left of ${
+      where.charAt(0).toLowerCase() + where.slice(1)
+    }`;
+}
+
+/**
+ * Settles this buyer's open invoices against the mint (bounded batch). The mint
+ * is the payment authority, so a client that paid the X-Lightning invoice and
+ * retried (BUD-07) is credited here even if it never polled the purchase.
+ */
+async function settlePendingPurchases(
+  paidStorage: PaidStorageService,
+  pubkey: string,
+): Promise<void> {
+  await paidStorage.processPendingPurchases(10, pubkey).catch((err) =>
+    console.error("[paid-storage] Upload-time settlement failed:", err)
+  );
 }

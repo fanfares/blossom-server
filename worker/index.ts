@@ -1,20 +1,25 @@
+import { BUILD_REVISION } from "../src/build-info.ts";
 import { Container } from "@cloudflare/containers";
+import { edgeOrForward, tursoConfigFromEnv } from "./edge-blobs.ts";
 import { d1One, handleMetadataApi, upsertDescriptor } from "./meta-api.ts";
 
 const HEX_64_RE = /^[a-f0-9]{64}$/;
-const DEPLOY_PROBE = "cd-check-2026-06-12-b";
+const DEPLOY_PROBE = BUILD_REVISION;
 
 type Env = {
   CF_ACCOUNT_ID: string;
   R2_ACCESS_KEY_ID: string;
   R2_SECRET_ACCESS_KEY: string;
   R2_BUCKET: string;
-  BLOSSOM_R2: R2Bucket;
+  /** Absent in the branch preview, which keeps blobs on the container disk. */
+  BLOSSOM_R2?: R2Bucket;
   blossom_metadata: D1Database;
   TURSO_DATABASE_URL?: string;
   TURSO_AUTH_TOKEN?: string;
   BLOSSOM_PUBLIC_DOMAIN?: string;
   BLOSSOM_ADMIN_PASSWORD?: string;
+  /** How long the container idles before sleeping; previews keep it awake longer. */
+  CONTAINER_SLEEP_AFTER?: string;
   /** Bearer token for /__meta admin reads and reindex; see worker/meta-api.ts. */
   BLOSSOM_META_ADMIN_TOKEN?: string;
   BLOSSOM_APP: DurableObjectNamespace<BlossomAppContainer>;
@@ -140,6 +145,9 @@ export class BlossomAppContainer extends Container {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // A branch preview keeps its SQLite and files on the container disk, so
+    // it must not sleep (and lose them) after ten idle minutes.
+    if (env.CONTAINER_SLEEP_AFTER) this.sleepAfter = env.CONTAINER_SLEEP_AFTER;
 
     const envVars: Record<string, string> = {
       CF_ACCOUNT_ID: env.CF_ACCOUNT_ID,
@@ -175,19 +183,37 @@ export default {
     const metaResponse = await handleMetadataApi(request, env, DEPLOY_PROBE);
     if (metaResponse) return metaResponse;
 
-    // Keep blob upload/download paths on the existing container runtime.
-    const container = env.BLOSSOM_APP.getByName("primary");
-    await container.start();
-    const response = await container.fetch(request);
-
-    ctx.waitUntil(
-      syncFromUploadResponse(request, response, env).catch(() => {}),
+    // Blob reads are served from R2 at the edge when the tombstone/metadata
+    // lookup and the R2 object agree; anything else goes to the container.
+    return await edgeOrForward(
+      request,
+      {
+        r2: env.BLOSSOM_R2,
+        turso: tursoConfigFromEnv(env),
+        waitUntil: (promise) => ctx.waitUntil(promise),
+        touchMirror: (hash, timestamp) => touchAccess(env, hash, timestamp),
+      },
+      () => forwardToContainer(request, env, ctx),
     );
-    ctx.waitUntil(
-      syncAccessFromBlobRead(request, response, env).catch(() => {}),
-    );
-    ctx.waitUntil(syncDelete(request, response, env).catch(() => {}));
-
-    return response;
   },
 };
+
+async function forwardToContainer(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const container = env.BLOSSOM_APP.getByName("primary");
+  await container.start();
+  const response = await container.fetch(request);
+
+  ctx.waitUntil(
+    syncFromUploadResponse(request, response, env).catch(() => {}),
+  );
+  ctx.waitUntil(
+    syncAccessFromBlobRead(request, response, env).catch(() => {}),
+  );
+  ctx.waitUntil(syncDelete(request, response, env).catch(() => {}));
+
+  return response;
+}

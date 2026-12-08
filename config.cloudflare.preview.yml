@@ -1,0 +1,127 @@
+# BRANCH PREVIEW config (fanfares-blossom-server-preview worker), derived from
+# config.cloudflare.staging.yml. Differences: metadata is a SQLite file and
+# blobs are files, both on the container disk (no Turso or R2 credentials), so
+# everything resets when the preview is redeployed or its container replaced.
+# The worker keeps the container awake (CONTAINER_SLEEP_AFTER) between tests.
+#
+# Original staging header follows.
+# Staging deployment config (fanfares-blossom-server-staging worker).
+# Identical to config.cloudflare.yml except where marked STAGING. The two
+# deliberate differences: paid storage is ON at a 5-sat test price, and the
+# public domain comes from the worker env so the application and Wrangler
+# deployment configuration retain a single canonical staging hostname.
+host: 0.0.0.0
+port: 3000
+
+# STAGING: interpolated from the worker's BLOSSOM_PUBLIC_DOMAIN var (bare
+# hostname, no scheme). Startup fails closed if it is unset, and BUD-11
+# server-scoped tokens are rejected if it is wrong — so it must match the
+# hostname clients actually use.
+publicDomain: "${BLOSSOM_PUBLIC_DOMAIN}"
+
+# Paid grants, reservations, ownership, and treasury state must survive
+# Cloudflare Container replacement. Local SQLite is ephemeral in this runtime.
+database:
+  path: /app/data/sqlite.db
+
+storage:
+  backend: local
+  local:
+    dir: /app/data/blobs
+  # Retention is pinned on purpose. Leaving storage.rules unset falls back to
+  # the schema defaults (images pruned after 1 month unaccessed, everything
+  # else after 1 week), and the prune loop deletes the R2 bytes of any blob
+  # without an active paid grant. With a durable database that would erase
+  # creators' published media; on the production Turso cutover it would hit
+  # every pre-seeded legacy blob on first boot. Rules also act as the MIME
+  # upload gate, so "*" keeps accepting every type. Any shorter retention
+  # must be an explicit operator decision.
+  rules:
+    - type: "*"
+      expiration: "100 years"
+  removeWhenNoOwners: false
+
+upload:
+  enabled: true
+  requireAuth: true
+
+# Only Fanfares users may write. BUD-11 auth alone proves nothing about who is
+# uploading (any generated key satisfies it), so writes are additionally
+# restricted to the pubkeys followed by the early-access curator's kind:3 list —
+# the same list the Fanfares API gates early access on, and the same list the
+# compose UI already checks client-side. Reads stay open for buyers.
+#
+# PREVIEW: ON, like staging and production. With it off on 2026-12-07 the
+# preview was an open file host on our domain (500 MB free per generated key),
+# and the server now refuses to start that way. Add testers to extraPubkeys.
+uploadAllowlist:
+  enabled: true
+  listPubkey: d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
+  relays:
+    - wss://fanfares.nostr1.com
+    - wss://relay.primal.net
+    - wss://relay.damus.io
+  # Break-glass: the curator key itself always retains write access, so a bad
+  # list or relay outage can never lock the operator out.
+  extraPubkeys:
+    - d7d8109ee43657ce6056ada4653006bbb641f31e50e85243681c2724507811ec
+  refreshSeconds: 300
+  staleSeconds: 86400
+  timeoutMs: 5000
+
+mirror:
+  enabled: false
+  requireAuth: true
+
+delete:
+  requireAuth: true
+
+list:
+  # Off, as in staging and production (2026-12-08).
+  enabled: false
+
+paidStorage:
+  # PREVIEW: free tier on, sales paused, as in staging and production.
+  enabled: true
+  purchasesEnabled: false
+  # Every uploader gets 500 MB (500 MiB) free; paid grants
+  # add to it. Files beyond it need a paid grant.
+  freeQuotaBytes: 524288000
+  # One package per buyer, extended or upgraded (prorated to its expiry).
+  packageUnits: [5, 10, 20, 50, 100]
+  # 100 GB for 5 years is the largest checkout.
+  maxUnitsPerPurchase: 500
+  priceSats: 5
+  maxDurationYears: 5
+  cashu:
+    mintUrl: https://mint.minibits.cash/Bitcoin
+    # Best first; new invoices fall back down the list when a mint fails or is
+    # rate limiting us. mint.cashu.chat is retired. Never drop a mint that may
+    # hold unsettled purchases: they are checked, claimed and forwarded at
+    # their own mint.
+    mintUrls:
+      - https://mint.minibits.cash/Bitcoin
+      - https://cashu.cz
+      - https://mint.westernbtc.com
+      - https://mint.21linz.at
+      - https://mint.chorus.community
+  treasury:
+    # PREVIEW: off while sales are paused (required by config validation).
+    # Where preview test payments may go is the owner's call; do not point
+    # this at a personal wallet without it.
+    enabled: false
+    retryIntervalSeconds: 60
+
+media:
+  enabled: false
+
+landing:
+  enabled: true
+  # STAGING: the title is the fastest way to see which server answered.
+  title: "Fanfares Blossom Server (branch preview)"
+
+report:
+  enabled: true
+
+dashboard:
+  enabled: false

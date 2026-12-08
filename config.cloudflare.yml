@@ -4,11 +4,11 @@ port: 3000
 # Canonical deployment hostname used for blob URLs and BUD-11 server-tag validation.
 publicDomain: "blossom.fanfares.live"
 
-# Temporary metadata backend for container runtime.
-# D1 is provisioned in wrangler.jsonc, but this Deno process cannot use Worker
-# bindings directly until a runtime integration refactor is completed.
+# Paid grants, reservations, ownership, and treasury state must survive
+# Cloudflare Container replacement. Local SQLite is ephemeral in this runtime.
 database:
-  path: ./data/sqlite.db
+  url: "${TURSO_DATABASE_URL}"
+  authToken: "${TURSO_AUTH_TOKEN}"
 
 storage:
   backend: r2
@@ -18,6 +18,18 @@ storage:
     accessKey: "${R2_ACCESS_KEY_ID}"
     secretKey: "${R2_SECRET_ACCESS_KEY}"
     tmpDir: /tmp/blossom-r2-tmp
+  # Retention is pinned on purpose. Leaving storage.rules unset falls back to
+  # the schema defaults (images pruned after 1 month unaccessed, everything
+  # else after 1 week), and the prune loop deletes the R2 bytes of any blob
+  # without an active paid grant. With a durable database that would erase
+  # creators' published media; on the production Turso cutover it would hit
+  # every pre-seeded legacy blob on first boot. Rules also act as the MIME
+  # upload gate, so "*" keeps accepting every type. Any shorter retention
+  # must be an explicit operator decision.
+  rules:
+    - type: "*"
+      expiration: "100 years"
+  removeWhenNoOwners: false
 
 upload:
   enabled: true
@@ -57,6 +69,45 @@ list:
   enabled: false
   requireAuth: false
 
+paidStorage:
+  # FREE TIER ON, SALES PAUSED (owner ruling 2026-12-08: 500 MB free per
+  # creator, no charging until the LLC is ready). `enabled` enforces the quota;
+  # `purchasesEnabled: false` means no invoice is ever created: purchases are
+  # refused with 403 and an upload over the free 500 MB gets a 413 with no
+  # X-Lightning. Turning sales on later is `purchasesEnabled: true` plus the
+  # treasury below, and needs the owner's go.
+  enabled: true
+  purchasesEnabled: false
+  # Every allowlisted uploader gets 500 MB (500 MiB) free, forever; paid grants
+  # add to it. The startup guard refuses to run with quotas on and the upload
+  # allowlist off, so the free tier never becomes free storage for any key.
+  freeQuotaBytes: 524288000
+  # The product the Fanfares storage page will sell once sales open, the same
+  # as staging. Unused while purchasesEnabled is false.
+  # One package per buyer, extended or upgraded (prorated to its expiry).
+  packageUnits: [5, 10, 20, 50, 100]
+  # 100 GB for 5 years is the largest checkout.
+  maxUnitsPerPurchase: 500
+  priceSats: 20
+  maxDurationYears: 5
+  cashu:
+    mintUrl: https://mint.minibits.cash/Bitcoin
+    # Best first; new invoices fall back down the list when a mint fails or is
+    # rate limiting us. Never drop a mint that may hold unsettled purchases:
+    # they are checked, claimed and forwarded at their own mint.
+    mintUrls:
+      - https://mint.minibits.cash/Bitcoin
+      - https://cashu.cz
+      - https://mint.westernbtc.com
+      - https://mint.21linz.at
+      - https://mint.chorus.community
+  treasury:
+    # Must stay off while purchasesEnabled is false (config validation fails
+    # otherwise). Enabling requires an explicit lightningAddress. The revenue
+    # destination is an operator decision; never pre-fill it here.
+    enabled: false
+    retryIntervalSeconds: 60
+
 media:
   enabled: false
 
@@ -64,8 +115,10 @@ landing:
   enabled: true
   title: "Fanfares Blossom Server"
 
+# BUD-09 reports stay on: the TAKE IT DOWN / NCII duty applies now. Removed
+# files are blocked for good with scripts/block-blob.ts (README, "Takedowns").
 report:
-  enabled: false
+  enabled: true
 
 dashboard:
   enabled: false
